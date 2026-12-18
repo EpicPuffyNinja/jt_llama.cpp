@@ -44,7 +44,12 @@ static __global__ void moe_group_ids_kernel(
     const bool is_head = (my_slot >= 0 && (prev_matches & (MOE_GRP_MAX_TOK - 1)) == 0);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const uint32_t mask = __ballot_sync(0xFFFFFFFFu, is_head);
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint64_t raw_mask = __ballot(is_head);
+    const uint32_t mask = (warpSize == 64 && (tid & 32)) ? (uint32_t)(raw_mask >> 32) : (uint32_t)raw_mask;
+#else
+    const uint32_t mask = (uint32_t)__ballot_sync(0xFFFFFFFFu, is_head);
+#endif
     const int lane_excl = __popc(mask & ((1u << lane) - 1u));
     if (lane == 0) {
         s_warp_tot[warp] = __popc(mask);
@@ -160,12 +165,12 @@ struct moe_vec_dot_multi<GGML_TYPE_IQ2_XXS, CNT> {
 
 #pragma unroll
         for (int k0 = 0; k0 < 8; k0 += 2) {
-            const int * grid_pos = (const int *) (iq2xxs_grid + aux8[k0/2]);
-            const int signs_packed = ksigns_iq2xs[(aux32 >> (7*k0/2)) & 0x7F];
-            const int signs0 = __vcmpne4(((signs_packed & 0x03) << 7) | ((signs_packed & 0x0C) << 21), 0x00000000);
-            const int grid0  = __vsub4(grid_pos[0] ^ signs0, signs0);
-            const int signs1 = __vcmpne4(((signs_packed & 0x30) << 3) | ((signs_packed & 0xC0) << 17), 0x00000000);
-            const int grid1  = __vsub4(grid_pos[1] ^ signs1, signs1);
+            const uint2 grid_pos = ((const uint2 *) iq2xxs_grid)[aux8[k0/2]];
+            const uint32_t signs = jt_unpack_ksigns(aux32 >> (7*k0/2));
+            const int signs0 = __vcmpne4(signs & 0x08040201u, 0);
+            const int grid0  = __vsub4(grid_pos.x ^ signs0, signs0);
+            const int signs1 = __vcmpne4(signs & 0x80402010u, 0);
+            const int grid1  = __vsub4(grid_pos.y ^ signs1, signs1);
 
 #pragma unroll
             for (int m = 0; m < CNT; ++m) {

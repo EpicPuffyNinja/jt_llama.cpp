@@ -419,6 +419,10 @@ if (GGML_CUDA)
     endif()
 endif()
 
+if (GGML_HIP)
+    set(GGML_HIPBLAS ON)
+endif()
+
 if (GGML_HIPBLAS)
     if (NOT EXISTS $ENV{ROCM_PATH})
         if (NOT EXISTS /opt/rocm)
@@ -450,8 +454,10 @@ if (GGML_HIPBLAS)
                     " Prefer setting the HIP compiler directly. See README for details.")
         endif()
     else()
-        # Forward AMDGPU_TARGETS to CMAKE_HIP_ARCHITECTURES.
-        if (AMDGPU_TARGETS AND NOT CMAKE_HIP_ARCHITECTURES)
+        # Forward GPU_TARGETS / AMDGPU_TARGETS to CMAKE_HIP_ARCHITECTURES.
+        if (GPU_TARGETS AND NOT CMAKE_HIP_ARCHITECTURES)
+            set(CMAKE_HIP_ARCHITECTURES ${GPU_TARGETS})
+        elseif (AMDGPU_TARGETS AND NOT CMAKE_HIP_ARCHITECTURES)
             set(CMAKE_HIP_ARCHITECTURES ${AMDGPU_TARGETS})
         endif()
         cmake_minimum_required(VERSION 3.21)
@@ -513,6 +519,10 @@ if (GGML_HIPBLAS)
     add_compile_definitions(GGML_CUDA_MIN_BATCH_OFFLOAD=${GGML_CUDA_MIN_BATCH_OFFLOAD})
     add_compile_definitions(GGML_CUDA_FUSION=${GGML_CUDA_FUSION})
 
+    if (GGML_HIP_GRAPHS)
+        add_compile_definitions(GGML_HIP_GRAPHS)
+    endif()
+
     if (GGML_HIP_UMA)
         add_compile_definitions(GGML_HIP_UMA)
     endif()
@@ -554,6 +564,15 @@ if (GGML_HIPBLAS)
         set(GGML_EXTRA_LIBS ${GGML_EXTRA_LIBS} hip::device)
     else()
         set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES LANGUAGE HIP)
+        # Clang 20+ enables real-true16 on gfx11xx, which can pack an unrelated 16-bit
+        # VALU temp into the upper half of a VGPR while global_load_d16_b16 is still in flight.
+        if (CMAKE_HIP_COMPILER_ID STREQUAL "Clang" AND CMAKE_HIP_COMPILER_VERSION VERSION_GREATER_EQUAL "20.0")
+            string(JOIN ";" _jt_hip_archs ${CMAKE_HIP_ARCHITECTURES})
+            if (_jt_hip_archs MATCHES "gfx11")
+                set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES
+                    COMPILE_OPTIONS "-Xclang;-target-feature;-Xclang;-real-true16")
+            endif()
+        endif()
     endif()
 
     if (GGML_STATIC)

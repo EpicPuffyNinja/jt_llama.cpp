@@ -112,13 +112,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         dst = &local_dst;
     }
 
-    // On AMD the tile kernels perform poorly, use the vec kernel instead:
+    // On AMD the tile kernels perform poorly, use the f32 vec kernel directly
+    // (vec_f16 triggers non-deterministic NaNs on quantized KV caches under ROCm 7.1).
     if (cc >= CC_OFFSET_AMD) {
-        if (precision == GGML_PREC_DEFAULT && fast_fp16_available(cc)) {
-            ggml_cuda_flash_attn_ext_vec_f16(ctx, dst);
-        } else {
-            ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
-        }
+        ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
         return;
     }
 
@@ -255,8 +252,7 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
     const int32_t precision = KQV->op_params[3];
     const int32_t n_swa = KQV->op_params[4];
     if (cc >= CC_OFFSET_AMD) {
-        return precision == GGML_PREC_DEFAULT ? ggml_cuda_fattn_vec_f16_is_supported(ctx, dst)
-                                              : ggml_cuda_fattn_vec_f32_is_supported(ctx, dst);
+        return ggml_cuda_fattn_vec_f32_is_supported(ctx, dst);
     }
 
     if (is_pascal_hs512(cc, K, V)) {

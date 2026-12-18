@@ -3377,8 +3377,23 @@ static __global__ void k_simple_gemm_T(int n, int nx, const src_t * x, const flo
     y += nb11 * iy;
     float sum = 0;
     if constexpr (std::is_same_v<src_t, float>) {
-        for (int j = threadIdx.x; j < n; j += blockDim.x) {
-            sum += x[j]*y[j];
+        if ((n & 3) == 0 && (((uintptr_t)x | (uintptr_t)y) & 15) == 0) {
+            const float4 * x4 = (const float4 *)x;
+            const float4 * y4 = (const float4 *)y;
+            float4 s4 = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int j = threadIdx.x; j < n/4; j += blockDim.x) {
+                const float4 vx = x4[j];
+                const float4 vy = y4[j];
+                s4.x = fmaf(vx.x, vy.x, s4.x);
+                s4.y = fmaf(vx.y, vy.y, s4.y);
+                s4.z = fmaf(vx.z, vy.z, s4.z);
+                s4.w = fmaf(vx.w, vy.w, s4.w);
+            }
+            sum = (s4.x + s4.y) + (s4.z + s4.w);
+        } else {
+            for (int j = threadIdx.x; j < n; j += blockDim.x) {
+                sum += x[j]*y[j];
+            }
         }
     }
     else if constexpr (std::is_same_v<src_t, half>) {
@@ -3426,8 +3441,12 @@ static int ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
          src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
          src0->ne[0] >= 1024 && src0->ne[2]*src0->ne[3] == 1 && src1->ne[2]*src1->ne[3] == 1 && src1->ne[1] <= 8) {
         auto nsm = ggml_cuda_info().devices[ctx.device].nsm;
+        const int cc_mm = ggml_cuda_info().devices[ctx.device].cc;
         bool few_rows = src0->ne[1] * src1->ne[1] <= nsm;
-        if (few_rows || (src1->ne[1] == 1 && src0->type != GGML_TYPE_F32 && !(src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft)))) {
+        // hipBLAS small-N Sgemm is very slow on MoE routers (128-512 rows, N<=8); route F32 through k_simple_gemm_T on AMD.
+        bool amd_small_f32 = GGML_CUDA_CC_IS_AMD(cc_mm) && src0->type == GGML_TYPE_F32 &&
+                             src0->ne[1] <= 1024 && !(src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft));
+        if (few_rows || amd_small_f32 || (src1->ne[1] == 1 && src0->type != GGML_TYPE_F32 && !(src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft)))) {
             int nth = few_rows ? 1024 : 256;
             dim3 grid(src0->ne[1], src1->ne[1], 1);
             if (src0->type == GGML_TYPE_F32) {
@@ -6123,6 +6142,7 @@ static void set_ggml_graph_node_properties(ggml_tensor * node, ggml_graph_node_p
     }
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         graph_node_properties->src_address[i] = node->src[i] ? node->src[i]->data : nullptr;
+        graph_node_properties->src_type[i]    = node->src[i] ? node->src[i]->type : GGML_TYPE_COUNT;
     }
     memcpy(graph_node_properties->op_params, node->op_params, GGML_MAX_OP_PARAMS);
 }
@@ -6167,13 +6187,19 @@ static void update_cuda_graph_executable(ggml_cuda_graph * graph) {
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
     cudaError_t stat = cudaGraphExecUpdate(graph->instance, graph->graph, &result_info);
+    const bool update_failed = (stat == cudaErrorGraphExecUpdateFailure);
 #else
     cudaGraphNode_t errorNode;
     cudaGraphExecUpdateResult result_info;
     cudaError_t stat = cudaGraphExecUpdate(graph->instance, graph->graph, &errorNode, &result_info);
+    const bool update_failed = (stat == cudaErrorGraphExecUpdateFailure)
+#ifdef GGML_USE_HIPBLAS
+        || (stat == cudaSuccess && result_info != hipGraphExecUpdateSuccess)
+#endif
+        ;
 #endif // CUDART_VERSION >= 12000
 
-    if (stat == cudaErrorGraphExecUpdateFailure) {
+    if (update_failed) {
 #ifndef NDEBUG
         GGML_CUDA_LOG_DEBUG("%s: CUDA graph update failed\n", __func__);
 #endif
@@ -6363,8 +6389,7 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                 }
                 return;
             }
-        }
-        if (cuda_graph_update_required) { // Update graph executable
+        } else if (cuda_graph_update_required) { // Update graph executable
             update_cuda_graph_executable(graph);
         }
         // Launch graph
@@ -6471,15 +6496,20 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
             else ++ps.graph_replays;
         } else {
             ++ps.graph_eager;
+#ifdef USE_CUDA_GRAPH
             if (graph && graph->disable_due_to_gpu_arch) ++ps.graph_dis_arch;
             else if (graph && graph->disable_due_to_too_many_updates) ++ps.graph_dis_updates;
             else ++ps.graph_dis_compat;
+#else
+            ++ps.graph_dis_compat;
+#endif
         }
     }
 
     try {
         evaluate_and_capture_cuda_graph(cuda_ctx, cgraph, graph_evaluated_or_captured, use_cuda_graph, cuda_graph_update_required);
     } catch (...) {
+#ifdef USE_CUDA_GRAPH
         // If an exception escaped while the stream was capturing, end the capture
         // before propagating so the caller can retry.
         cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
@@ -6487,20 +6517,19 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
             cudaStreamIsCapturing(cuda_ctx->stream(), &capture_status) == cudaSuccess &&
             capture_status != cudaStreamCaptureStatusNone) {
             cudaGraph_t captured = nullptr;
-            cudaStreamEndCapture(cuda_ctx->stream(), &captured);
+            (void)cudaStreamEndCapture(cuda_ctx->stream(), &captured);
             if (captured != nullptr) {
-                cudaGraphDestroy(captured);
+                (void)cudaGraphDestroy(captured);
             }
-#ifdef USE_CUDA_GRAPH
             if (graph != nullptr) {
                 graph->disable_due_to_failed_graph_capture = true;
             }
-#endif
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
             if (--ggml_cuda_lock_counter == 0) {
                 ggml_cuda_lock_cv.notify_all();
             }
         }
+#endif
         throw;
     }
 
