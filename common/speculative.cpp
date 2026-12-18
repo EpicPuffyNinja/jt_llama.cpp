@@ -1636,6 +1636,106 @@ void common_speculative_prepare_dflash_prefill(
     dflash_state->prepare_prefill();
 }
 
+bool common_speculative_save_dflash_state(const common_speculative * spec, const char * path) {
+    if (spec == nullptr || path == nullptr || !*path) {
+        return false;
+    }
+    const auto * st = common_speculative_get_dflash_state(spec);
+    if (st == nullptr || !st->ready || st->target_window_rows <= 0) {
+        return false;
+    }
+    const std::string kv_path = std::string(path) + ".kv";
+    if (!llama_dflash_save_kv_state_file(st->ctx_dft, kv_path.c_str())) {
+        return false;
+    }
+    FILE * fp = std::fopen(path, "wb");
+    if (!fp) {
+        return false;
+    }
+    struct meta_hdr {
+        char      magic[8]; // "JTDFST01"
+        uint32_t  version;  // 1
+        int32_t   cross_ctx;
+        int32_t   target_window_rows;
+        llama_pos last_target_pos;
+        uint64_t  target_window_version;
+    };
+    meta_hdr hdr = {};
+    std::memcpy(hdr.magic, "JTDFST01", 8);
+    hdr.version = 1;
+    hdr.cross_ctx = st->cross_ctx;
+    hdr.target_window_rows = st->target_window_rows;
+    hdr.last_target_pos = st->last_target_pos;
+    hdr.target_window_version = st->target_window_version;
+    bool ok = std::fwrite(&hdr, sizeof(hdr), 1, fp) == 1 &&
+              (int32_t) st->target_window_pos.size() == st->target_window_rows &&
+              std::fwrite(st->target_window_pos.data(), sizeof(llama_pos), (size_t) st->target_window_rows, fp) == (size_t) st->target_window_rows;
+    std::fclose(fp);
+    return ok;
+}
+
+bool common_speculative_load_dflash_state(common_speculative * spec, const char * path) {
+    if (spec == nullptr || path == nullptr || !*path) {
+        return false;
+    }
+    auto * st = common_speculative_get_dflash_state(spec);
+    if (st == nullptr || !st->ready) {
+        return false;
+    }
+    FILE * fp = std::fopen(path, "rb");
+    if (!fp) {
+        return false;
+    }
+    struct meta_hdr {
+        char      magic[8];
+        uint32_t  version;
+        int32_t   cross_ctx;
+        int32_t   target_window_rows;
+        llama_pos last_target_pos;
+        uint64_t  target_window_version;
+    };
+    meta_hdr hdr = {};
+    if (std::fread(&hdr, sizeof(hdr), 1, fp) != 1 ||
+            std::memcmp(hdr.magic, "JTDFST01", 8) != 0 ||
+            hdr.version != 1 ||
+            hdr.cross_ctx != st->cross_ctx ||
+            hdr.target_window_rows <= 0 ||
+            hdr.target_window_rows > st->cross_ctx) {
+        std::fclose(fp);
+        return false;
+    }
+    std::vector<llama_pos> pos((size_t) hdr.target_window_rows);
+    const bool pos_ok = std::fread(pos.data(), sizeof(llama_pos), pos.size(), fp) == pos.size();
+    std::fclose(fp);
+    if (!pos_ok) {
+        return false;
+    }
+    const std::string kv_path = std::string(path) + ".kv";
+    if (!llama_dflash_load_kv_state_file(st->ctx_dft, kv_path.c_str())) {
+        return false;
+    }
+    st->target_window_pos = std::move(pos);
+    st->target_window_rows = hdr.target_window_rows;
+    st->target_window_ring_filled = hdr.target_window_rows;
+    st->target_window_ring_write_pos = hdr.target_window_rows % st->cross_ctx;
+    st->target_window_version = hdr.target_window_version;
+    st->target_window_keep_rows = hdr.target_window_rows;
+    st->target_window_append_rows = 0;
+    st->target_window_replace = false;
+    st->target_window_materialized = false;
+    st->last_target_pos = hdr.last_target_pos;
+    st->target_window.clear();
+    st->target_window_append_features.clear();
+    llama_dflash_window_update wu = {};
+    wu.version = st->target_window_version;
+    wu.keep_rows = st->target_window_rows;
+    wu.append_rows = 0;
+    wu.replace = false;
+    return llama_set_dflash_target_features_view(
+            st->ctx_dft, nullptr, 0, st->target_window_rows,
+            st->target_window_pos.data(), &wu);
+}
+
 llama_tokens common_speculative_draft(
         common_speculative * spec,
         common_params_speculative & params,
@@ -3656,7 +3756,10 @@ common_speculative_round_result common_speculative_run_round(
         verify_indices.push_back((int) i + 1);
     }
 
-    if (llama_decode(ctx, verify_batch) != 0) {
+    llama_set_spec_verify(ctx, true);
+    const int verify_rc = llama_decode(ctx, verify_batch);
+    llama_set_spec_verify(ctx, false);
+    if (verify_rc != 0) {
         llama_batch_free(verify_batch);
         result.failed = true;
         result.error = "speculative verify decode failed";

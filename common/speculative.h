@@ -125,6 +125,10 @@ void common_speculative_prepare_dflash_prefill(
         const common_params_speculative & params,
         int32_t n_draft_max);
 
+// save/load dflash sidecar state for session resume
+bool common_speculative_save_dflash_state(const common_speculative * spec, const char * path);
+bool common_speculative_load_dflash_state(common_speculative * spec, const char * path);
+
 // apply per-request runtime parameters before prompt warmup can touch companion state
 void common_speculative_prepare_request(common_speculative * spec, common_params_speculative & params);
 

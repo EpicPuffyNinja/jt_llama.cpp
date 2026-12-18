@@ -131,6 +131,16 @@ struct state {
         tail = s;
     }
 
+    void touch_lru_head(int32_t s) {
+        if (s == head) return;
+        if (prev[s] >= 0) next[prev[s]] = next[s]; else head = next[s];
+        if (next[s] >= 0) prev[next[s]] = prev[s]; else tail = prev[s];
+        prev[s] = -1;
+        next[s] = head;
+        if (head >= 0) prev[head] = s; else tail = s;
+        head = s;
+    }
+
     void move_class(int32_t s, int c) {
         const int from = list_of[s];
         if (from == c && s == class_tail[from]) return;
@@ -140,6 +150,18 @@ struct state {
         next[s] = -1;
         if (class_tail[c] >= 0) next[class_tail[c]] = s; else class_head[c] = s;
         class_tail[c] = s;
+        list_of[s] = (int8_t) c;
+    }
+
+    void move_class_head(int32_t s, int c) {
+        const int from = list_of[s];
+        if (from == c && s == class_head[from]) return;
+        if (prev[s] >= 0) next[prev[s]] = next[s]; else class_head[from] = next[s];
+        if (next[s] >= 0) prev[next[s]] = prev[s]; else class_tail[from] = prev[s];
+        prev[s] = -1;
+        next[s] = class_head[c];
+        if (class_head[c] >= 0) prev[class_head[c]] = s; else class_tail[c] = s;
+        class_head[c] = s;
         list_of[s] = (int8_t) c;
     }
 
@@ -316,6 +338,242 @@ struct state {
             std::vector<fill> & fills, size_t & n_hit, size_t & n_eviction, bool tick = true) {
         if (policy == kind::lru) return plan_lru(il, ids, n_ids, fills, n_hit, n_eviction);
         return plan_classlru(il, ids, n_ids, n_tokens, tick, fills, n_hit, n_eviction);
+    }
+
+    // Race-safe lookahead planner for next_il while protected_il is still running on stream 0:
+    //  - skips slots belonging to protected_il's active experts (seen[e] == seen_gen) so we don't clobber live reads
+    //  - skips next_il's own predicted experts and leaves clock/crf untouched until actual use
+    //  - inserts at class_head[0] / LRU head so wrong guesses get recycled first without trashing warm slots
+    void plan_prefetch(int32_t next_il, int32_t protected_il,
+            const int32_t * pred_ids, size_t n_pred, int32_t max_prefetch,
+            std::vector<fill> & fills, size_t & n_eviction) {
+        fills.clear();
+        n_eviction = 0;
+        if (max_prefetch <= 0 || !pred_ids || n_pred == 0 || n_slots <= 0) return;
+        if (next_il < 0 || (size_t) next_il >= slot_map.size() || !slot_map[next_il]) return;
+
+        int32_t * next_slots = slot_map[next_il];
+        auto is_in_pred = [&](int32_t e) {
+            for (size_t i = 0; i < n_pred; ++i) {
+                if (pred_ids[i] == e) return true;
+            }
+            return false;
+        };
+        auto is_protected = [&](int32_t key) {
+            if (key < 0) return false;
+            if (is_selected(protected_il, key)) return true;
+            if (key_layer(key) == next_il && is_in_pred(key_expert(key))) return true;
+            return false;
+        };
+
+        for (size_t i = 0; i < n_pred && (int32_t) fills.size() < max_prefetch; ++i) {
+            const int32_t e = pred_ids[i];
+            if (e < 0 || e >= n_expert) continue;
+            if (next_slots[e] >= 0) continue; // already resident or already prefetched
+            int32_t s = -1;
+            if (policy == kind::lru) {
+                for (int32_t cur = head; cur >= 0; cur = next[cur]) {
+                    if (!is_protected(key_of[cur])) { s = cur; break; }
+                }
+            } else {
+                s = try_class_victim(is_protected);
+            }
+            if (s < 0) break;
+            if (key_of[s] >= 0) {
+                const int32_t old = key_of[s];
+                slot_map[key_layer(old)][key_expert(old)] = -1;
+                ++n_eviction;
+            }
+            const bool was_empty = key_of[s] < 0;
+            const int32_t key = make_key(next_il, e);
+            key_of[s] = key;
+            filled_real_slots += was_empty;
+            next_slots[e] = s;
+            if (policy == kind::lru) touch_lru_head(s);
+            else move_class_head(s, 0);
+            fills.push_back({ e, s });
+        }
+    }
+
+    // Tier-2 pinned RAM ClassLRU admission; caller passes a predicate to protect in-flight
+    // io_uring / H2D slots. Returns slot >= 0 (or -1 if everything is pinned).
+    template <typename IsProtected>
+    int32_t admit_slot_protected(int32_t il, int32_t expert, int64_t n_tokens, bool tick,
+            bool at_head, IsProtected is_protected, bool & was_hit, size_t & n_eviction) {
+        was_hit = false;
+        n_eviction = 0;
+        if (il < 0 || (size_t) il >= slot_map.size() || !slot_map[il] ||
+                expert < 0 || expert >= n_expert || n_slots <= 0) {
+            return -1;
+        }
+        int32_t * slots = slot_map[il];
+        const int32_t key = make_key(il, expert);
+        if (slots[expert] >= 0) {
+            was_hit = true;
+            const int32_t s = slots[expert];
+            if (!at_head) {
+                if (policy == kind::classlru) {
+                    use(il, key);
+                    move_class(s, class_of(key));
+                    if (tick) clock[il] += n_tokens;
+                } else {
+                    touch_lru(s);
+                }
+            }
+            return s;
+        }
+        int32_t s = -1;
+        if (policy == kind::lru) {
+            for (int32_t cur = head; cur >= 0; cur = next[cur]) {
+                if (!is_protected(cur, key_of[cur])) { s = cur; break; }
+            }
+        } else {
+            double best_score = -1.0;
+            for (int c = 0; c < n_class; ++c) {
+                int32_t cur = class_head[c];
+                while (cur >= 0 && is_protected(cur, key_of[cur])) cur = next[cur];
+                if (cur < 0) continue;
+                const int32_t k = key_of[cur];
+                if (k < 0) { s = cur; break; }
+                const int64_t age = clock[key_layer(k)] - last_use[k];
+                const double score = std::ldexp((double) age, -c);
+                if (score > best_score) {
+                    s = cur;
+                    best_score = score;
+                }
+            }
+        }
+        if (s < 0) return -1;
+        if (key_of[s] >= 0) {
+            const int32_t old = key_of[s];
+            slot_map[key_layer(old)][key_expert(old)] = -1;
+            ++n_eviction;
+        }
+        const bool was_empty = key_of[s] < 0;
+        key_of[s] = key;
+        filled_real_slots += was_empty;
+        slots[expert] = s;
+        if (policy == kind::classlru) {
+            if (!at_head) {
+                use(il, key);
+                move_class(s, class_of(key));
+                if (tick) clock[il] += n_tokens;
+            } else {
+                move_class_head(s, 0);
+            }
+        } else {
+            if (at_head) touch_lru_head(s);
+            else touch_lru(s);
+        }
+        return s;
+    }
+
+    // clear cache metadata in [s_begin, s_end) before streaming prefill borrows that bank slice
+    void invalidate_slot_range(int32_t s_begin, int32_t s_end) {
+        const int32_t hi = std::min(s_end, n_slots);
+        for (int32_t s = std::max(0, s_begin); s < hi; ++s) {
+            if (key_of[s] >= 0) {
+                const int32_t old = key_of[s];
+                slot_map[key_layer(old)][key_expert(old)] = -1;
+                key_of[s] = -1;
+                if (filled_real_slots > 0) --filled_real_slots;
+                if (policy == kind::lru) touch_lru_head(s);
+                else move_class_head(s, 0);
+            }
+        }
+    }
+
+    // seed hot prefill experts into the warm region [s_begin, s_end) without kicking out
+    // slots from `il` or already-warm decode experts (class >= 1)
+    int32_t seed_slot_in_range(int32_t il, int32_t expert, int32_t s_begin, int32_t s_end,
+            float freq_boost, bool & was_hit) {
+        (void) freq_boost;
+        was_hit = false;
+        const int32_t lo = std::max(0, s_begin);
+        const int32_t hi = std::min(s_end, n_slots);
+        if (il < 0 || (size_t) il >= slot_map.size() || !slot_map[il] ||
+                expert < 0 || expert >= n_expert || lo >= hi) {
+            return -1;
+        }
+        int32_t * slots = slot_map[il];
+        const int32_t key = make_key(il, expert);
+        const int32_t cur_s = slots[expert];
+        if (cur_s >= lo && cur_s < hi) {
+            was_hit = true;
+            if (policy == kind::classlru) {
+                last_use[key] = clock[il];
+            } else {
+                touch_lru(cur_s);
+            }
+            return cur_s;
+        }
+        if (cur_s >= 0) {
+            // detach from outside [lo, hi) before re-seeding
+            key_of[cur_s] = -1;
+            slots[expert] = -1;
+            if (filled_real_slots > 0) --filled_real_slots;
+            if (policy == kind::lru) touch_lru_head(cur_s);
+            else move_class_head(cur_s, 0);
+        }
+
+        int32_t best = -1;
+        if (policy == kind::lru) {
+            for (int32_t cur = head; cur >= 0; cur = next[cur]) {
+                if (cur < lo || cur >= hi) continue;
+                const int32_t k = key_of[cur];
+                if (k < 0) { best = cur; break; }
+                if (key_layer(k) == il) continue;
+                best = cur;
+                break;
+            }
+        } else {
+            // only take empty or cold class-0 slots so warm decode working sets survive across prompts
+            for (int32_t cur = class_head[0]; cur >= 0; cur = next[cur]) {
+                if (cur < lo || cur >= hi) continue;
+                const int32_t k = key_of[cur];
+                if (k < 0) { best = cur; break; }
+                if (key_layer(k) == il) continue;
+                if (best < 0) best = cur;
+            }
+        }
+        if (best < 0) return -1;
+        if (key_of[best] >= 0) {
+            const int32_t old = key_of[best];
+            slot_map[key_layer(old)][key_expert(old)] = -1;
+        } else {
+            ++filled_real_slots;
+        }
+        key_of[best] = key;
+        slots[expert] = best;
+        if (policy == kind::classlru) {
+            // land at cold class-0 so real decode hits promote it and unused prefill junk evicts first
+            crf[key] = 1.0f;
+            last_use[key] = clock[il];
+            move_class(best, 0);
+        } else {
+            touch_lru(best);
+        }
+        return best;
+    }
+
+    // register a leftover streaming expert at class-0/LRU head so decode hits it for free if needed
+    void register_inplace_slot(int32_t il, int32_t expert, int32_t slot) {
+        if (il < 0 || (size_t) il >= slot_map.size() || !slot_map[il] ||
+                expert < 0 || expert >= n_expert || slot < 0 || slot >= n_slots) {
+            return;
+        }
+        if (slot_map[il][expert] >= 0 || key_of[slot] >= 0) return;
+        const int32_t key = make_key(il, expert);
+        key_of[slot] = key;
+        slot_map[il][expert] = slot;
+        ++filled_real_slots;
+        if (policy == kind::classlru) {
+            crf[key] = std::max(1.0f, decayed_crf(il, key) + 1.0f);
+            last_use[key] = clock[il];
+            move_class_head(slot, 0);
+        } else {
+            touch_lru_head(slot);
+        }
     }
 
     bool plan_with_cpu_share(int32_t il, const int32_t * ids, size_t n_ids,

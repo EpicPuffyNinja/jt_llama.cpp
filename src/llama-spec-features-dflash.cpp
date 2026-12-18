@@ -80,7 +80,13 @@ void llama_set_dflash_visible_cross_ctx(
         return;
     }
 
-    const int32_t safe_cross_ctx = std::max<int32_t>(0, cross_ctx);
+    int32_t safe_cross_ctx = std::max<int32_t>(0, cross_ctx);
+    if (const char * env_cc = std::getenv("JT_DFLASH_CROSS_CTX"); env_cc && *env_cc) {
+        const int32_t cap = std::atoi(env_cc);
+        if (cap > 0 && safe_cross_ctx > 0) {
+            safe_cross_ctx = std::min<int32_t>(safe_cross_ctx, std::max<int32_t>(256, cap));
+        }
+    }
     ctx->dflash.visible_cross_ctx = ctx->cparams.swa_compress
             ? ctx->model.dflash_swa_compress_cross_ctx(safe_cross_ctx, true)
             : safe_cross_ctx;
@@ -376,8 +382,16 @@ static bool llama_set_dflash_target_features_impl(
             window_update->append_features != nullptr &&
             window_update->append_floats > 0 &&
             window_update->append_rows > 0;
+    const bool have_cached_only =
+            ctx != nullptr &&
+            ctx->dflash.kv.cache_valid &&
+            window_update != nullptr &&
+            window_update->version == ctx->dflash.kv.cache_applied_window_version &&
+            window_update->append_rows == 0 &&
+            !window_update->replace &&
+            target_positions != nullptr;
 
-    if (ctx == nullptr || n_rows <= 0 || (!have_full_features && !have_append_features)) {
+    if (ctx == nullptr || n_rows <= 0 || (!have_full_features && !have_append_features && !have_cached_only)) {
         return false;
     }
 

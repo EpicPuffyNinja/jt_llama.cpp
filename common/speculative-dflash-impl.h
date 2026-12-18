@@ -137,6 +137,22 @@ struct common_speculative_state_dflash : public common_speculative_state {
     uint64_t generated_tokens = 0;
     uint64_t target_window_ring_wraps = 0;
 
+    // adaptive draft width (JT_DFLASH_ADAPT=1) - 3-rung ladder {3,11,15} keeps cuda graphs happy
+    // and lines up T={4,12,16} with MOE_GRP_MAX_TOK=4
+    bool     adapt_enabled     = false;
+    std::vector<int32_t> adapt_ladder;
+    size_t   adapt_rung_idx    = 0;
+    size_t   adapt_start_idx   = 0;
+    double   adapt_ema_acc     = 0.0;
+    int32_t  adapt_dwell       = 0;
+    int32_t  adapt_min_dwell   = 6;
+    double   adapt_alpha       = 0.25;
+    double   adapt_up_frac     = 0.72;
+    double   adapt_dn_frac     = 0.62;
+    std::vector<uint64_t> adapt_rung_rounds;
+    uint64_t adapt_up_switches = 0;
+    uint64_t adapt_dn_switches = 0;
+
     common_speculative_state_dflash(
             enum common_speculative_type type,
             llama_context * ctx_tgt,
@@ -276,6 +292,47 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
         llama_set_dflash_visible_cross_ctx(ctx_dft, this->cross_ctx);
         llama_set_dflash_dspark(ctx_dft, is_dspark);
+
+        if (const char * env_ad = std::getenv("JT_DFLASH_ADAPT"); env_ad && *env_ad && std::atoi(env_ad) != 0) {
+            adapt_enabled = true;
+            int32_t min_rung = 3;
+            if (const char * e = std::getenv("JT_DFLASH_ADAPT_MIN"); e && *e) {
+                min_rung = std::clamp<int32_t>(std::atoi(e), 1, std::max<int32_t>(1, block_size - 1));
+            }
+            if (const char * e = std::getenv("JT_DFLASH_ADAPT_DWELL"); e && *e) {
+                adapt_min_dwell = std::clamp<int32_t>(std::atoi(e), 1, 32);
+            }
+            if (const char * e = std::getenv("JT_DFLASH_ADAPT_UP"); e && *e) {
+                adapt_up_frac = std::clamp<double>(std::strtod(e, nullptr), 0.30, 0.95);
+            }
+            if (const char * e = std::getenv("JT_DFLASH_ADAPT_DN"); e && *e) {
+                adapt_dn_frac = std::clamp<double>(std::strtod(e, nullptr), 0.10, 0.80);
+            }
+            const int32_t max_cap = std::min<int32_t>(
+                    active_width > 0 ? active_width : (block_size - 1),
+                    is_dspark ? block_size : std::max<int32_t>(1, block_size - 1));
+            // skip 7, jumping 3 <-> 11 <-> 15 avoids cutting off good runs early on mixed prompts
+            const int32_t base_rungs[] = { 3, 11, 15 };
+            for (int32_t r : base_rungs) {
+                if (r >= min_rung && r <= max_cap) {
+                    adapt_ladder.push_back(r);
+                }
+            }
+            if (adapt_ladder.empty() || adapt_ladder.back() < max_cap) {
+                adapt_ladder.push_back(max_cap);
+            }
+            adapt_rung_rounds.assign(adapt_ladder.size(), 0);
+            // warm-start around 11
+            adapt_start_idx = 0;
+            for (size_t i = 0; i < adapt_ladder.size(); ++i) {
+                if (adapt_ladder[i] <= 11) adapt_start_idx = i;
+            }
+            adapt_rung_idx = adapt_start_idx;
+            adapt_ema_acc = 0.55 * (double) adapt_ladder[adapt_rung_idx];
+            LOG_INF("%s: jt_dflash_adapt enabled=1 rungs=%zu start=%d max=%d dwell=%d up=%.2f dn=%.2f\n",
+                    __func__, adapt_ladder.size(), adapt_ladder[adapt_rung_idx], max_cap,
+                    adapt_min_dwell, adapt_up_frac, adapt_dn_frac);
+        }
         LOG_INF("%s: DFlash context ready (n_ctx=%d, block_size=%d, query_capacity=%d, active_width=%d, cross_ctx=%d, n_target_features=%d, n_target_layers=%d, target_tap=%s, host_ring=%.2f MiB)\n",
                 __func__, llama_n_ctx(ctx_dft), block_size, query_capacity, active_width, this->cross_ctx,
                 n_target_features, n_target_layers,
@@ -283,6 +340,23 @@ struct common_speculative_state_dflash : public common_speculative_state {
                 (double) target_window_ring.size() * sizeof(float) / (1024.0 * 1024.0));
     }
     ~common_speculative_state_dflash() override {
+        if (adapt_enabled && !adapt_ladder.empty()) {
+            uint64_t tot_r = 0;
+            uint64_t tot_n = 0;
+            std::string hist;
+            for (size_t i = 0; i < adapt_ladder.size(); ++i) {
+                tot_r += adapt_rung_rounds[i];
+                tot_n += adapt_rung_rounds[i] * (uint64_t) adapt_ladder[i];
+                if (i > 0) hist += " ";
+                hist += "r" + std::to_string(adapt_ladder[i]) + "=" + std::to_string(adapt_rung_rounds[i]);
+            }
+            LOG_INF("%s: jt_dflash_adapt_stats rounds=%llu avg_n_draft=%.2f up=%llu dn=%llu hist=[%s]\n",
+                    __func__, (unsigned long long) tot_r,
+                    tot_r > 0 ? (double) tot_n / (double) tot_r : 0.0,
+                    (unsigned long long) adapt_up_switches,
+                    (unsigned long long) adapt_dn_switches,
+                    hist.c_str());
+        }
         if (rebuild_count > 0) {
             LOG_INF("%s: DFlash cache rebuilds=%llu rows=%llu rebuild+decode=%.3f ms rows/token=%.3f host_ring_wraps=%llu\n",
                     __func__,
@@ -312,6 +386,11 @@ struct common_speculative_state_dflash : public common_speculative_state {
         rebuild_decode_time_us = 0;
         generated_tokens = 0;
         target_window_ring_wraps = 0;
+        if (adapt_enabled && !adapt_ladder.empty()) {
+            adapt_rung_idx = adapt_start_idx;
+            adapt_ema_acc = 0.55 * (double) adapt_ladder[adapt_rung_idx];
+            adapt_dwell = 0;
+        }
     }
 
     void prepare_prefill() {
@@ -337,9 +416,13 @@ struct common_speculative_state_dflash : public common_speculative_state {
                     __func__, params.n_max, query_capacity);
             return;
         }
-        const int32_t n_keep = is_dsv4_dspark
+        int32_t n_keep = is_dsv4_dspark
                 ? params.n_max
                 : std::min<int32_t>(params.n_max, max_draft_tokens);
+        if (adapt_enabled && !adapt_ladder.empty()) {
+            n_keep = std::min<int32_t>(n_keep, adapt_ladder[adapt_rung_idx]);
+            adapt_rung_rounds[adapt_rung_idx]++;
+        }
         if (n_keep <= 0) {
             return;
         }
@@ -499,7 +582,28 @@ struct common_speculative_state_dflash : public common_speculative_state {
     }
 
     void accept(uint16_t n_accepted) override {
-        GGML_UNUSED(n_accepted);
+        if (!adapt_enabled || adapt_ladder.empty()) {
+            return;
+        }
+        adapt_ema_acc = (1.0 - adapt_alpha) * adapt_ema_acc + adapt_alpha * (double) n_accepted;
+        ++adapt_dwell;
+        if (adapt_dwell >= adapt_min_dwell) {
+            const int32_t cur_n = adapt_ladder[adapt_rung_idx];
+            if (adapt_rung_idx + 1 < adapt_ladder.size() &&
+                    adapt_ema_acc >= adapt_up_frac * (double) cur_n) {
+                ++adapt_rung_idx;
+                ++adapt_up_switches;
+                adapt_dwell = 0;
+            } else if (adapt_rung_idx > 0) {
+                const int32_t prev_n = adapt_ladder[adapt_rung_idx - 1];
+                // hysteresis so we don't thrash rungs every other round
+                if (adapt_ema_acc <= adapt_dn_frac * (double) prev_n) {
+                    --adapt_rung_idx;
+                    ++adapt_dn_switches;
+                    adapt_dwell = 0;
+                }
+            }
+        }
     }
 };
 

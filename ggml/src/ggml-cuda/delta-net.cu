@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "delta-net.cuh"
+#include "ggml-per-step-mirror.h"
 #include <cstdlib>
 #include <cstring>
 
@@ -43,7 +44,8 @@ __global__ void delta_net_recurrent_f32(
     const int repeat_type,
     const int64_t n_tokens,
     const int64_t n_seqs,
-    size_t vnb1, size_t vnb2, size_t vnb3) {
+    size_t vnb1, size_t vnb2, size_t vnb3,
+    const int64_t qk_stride_head_override = 0) {
     constexpr int warps_per_head = HEAD_DIM/WARP_SIZE;
     const int batch_idx = blockIdx.x / (warps_per_head*n_heads);
     const int sub_head_idx  = blockIdx.x % (warps_per_head*n_heads);
@@ -55,9 +57,8 @@ __global__ void delta_net_recurrent_f32(
     // Strides for input tensors (column-major)
     // Q/K/V: [HEAD_DIM, n_tokens, n_heads, n_seqs]
     const int64_t qkv_stride_token = HEAD_DIM;
-    const int64_t qkv_stride_head = HEAD_DIM * n_tokens;
-    const int64_t qkv_stride_batch = HEAD_DIM * n_tokens * n_heads;
-    const int64_t qkv_stride_batch_kq = qkv_stride_batch / gqa_ratio;
+    const int64_t qkv_stride_head = qk_stride_head_override > 0 ? qk_stride_head_override : (HEAD_DIM * n_tokens);
+    const int64_t qkv_stride_batch_kq = qkv_stride_head * (n_heads / gqa_ratio);
 
     // G/Beta: [n_tokens, 1, n_heads, n_seqs] / [1, n_tokens, n_heads, n_seqs]
     //const int64_t g_stride_head = n_tokens;
@@ -198,7 +199,8 @@ __global__ void __launch_bounds__(block_size, 3) delta_net_tiled_f32(
     const int repeat_type,
     const int64_t n_tokens,
     const int64_t n_seqs,
-    size_t vnb1, size_t vnb2, size_t vnb3) {
+    size_t vnb1, size_t vnb2, size_t vnb3,
+    const int64_t qk_stride_head_override = 0) {
     constexpr int warps_per_head = HEAD_DIM/WARP_SIZE;
     constexpr int num_warps = block_size/WARP_SIZE;
     constexpr int ncol = HEAD_DIM/num_warps;
@@ -211,9 +213,8 @@ __global__ void __launch_bounds__(block_size, 3) delta_net_tiled_f32(
     const int tid = threadIdx.x;
 
     const int64_t qkv_stride_token = HEAD_DIM;
-    const int64_t qkv_stride_head = HEAD_DIM * n_tokens;
-    const int64_t qkv_stride_batch = HEAD_DIM * n_tokens * n_heads;
-    const int64_t qkv_stride_batch_kq = qkv_stride_batch / gqa_ratio;
+    const int64_t qkv_stride_head = qk_stride_head_override > 0 ? qk_stride_head_override : (HEAD_DIM * n_tokens);
+    const int64_t qkv_stride_batch_kq = qkv_stride_head * (n_heads / gqa_ratio);
     const int64_t g_stride_batch = n_tokens * n_heads;
     const int64_t state_head_offset = head_idx * HEAD_DIM * HEAD_DIM;
     const int64_t state_batch_stride = HEAD_DIM * HEAD_DIM * n_heads;
@@ -410,6 +411,62 @@ __global__ void __launch_bounds__(block_size, 3) delta_net_tiled_f32(
     }
 }
 
+// pack (q,k,v,g,beta) for 0..n_save-1 into contiguous gpu replay buf (cuda-graph safe)
+__global__ void delta_net_pack_inputs_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k,
+    const float * __restrict__ v,
+    const float * __restrict__ g,
+    const float * __restrict__ beta_in,
+    float * __restrict__ dst_packed,
+    const int64_t head_dim,
+    const int64_t n_tokens,
+    const int64_t n_save,
+    const int64_t max_save,
+    const int64_t n_heads,
+    const int64_t n_heads_kq,
+    const size_t  vnb1,
+    const size_t  vnb2) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t n_qk = head_dim * n_save * n_heads_kq;
+    const int64_t n_v  = head_dim * n_save * n_heads;
+    const int64_t n_gb = n_heads * n_save;
+
+    const int64_t q_off = 0;
+    const int64_t k_off = q_off + head_dim * max_save * n_heads_kq;
+    const int64_t v_off = k_off + head_dim * max_save * n_heads_kq;
+    const int64_t g_off = v_off + head_dim * max_save * n_heads;
+    const int64_t b_off = g_off + n_heads * max_save;
+
+    if (idx < n_qk) {
+        const int64_t d = idx % head_dim;
+        const int64_t tmp = idx / head_dim;
+        const int64_t t = tmp % n_save;
+        const int64_t h = tmp / n_save;
+        const int64_t src_i = h * (head_dim * n_tokens) + t * head_dim + d;
+        const int64_t dst_i = h * (head_dim * max_save) + t * head_dim + d;
+        dst_packed[q_off + dst_i] = q[src_i];
+        dst_packed[k_off + dst_i] = k[src_i];
+        return;
+    }
+    const int64_t idx_v = idx - n_qk;
+    if (idx_v < n_v) {
+        const int64_t d = idx_v % head_dim;
+        const int64_t tmp = idx_v / head_dim;
+        const int64_t t = tmp % n_save;
+        const int64_t h = tmp / n_save;
+        const int64_t src_i = (int64_t) (h * vnb2 + t * vnb1) + d;
+        const int64_t dst_i = h * (head_dim * max_save) + t * head_dim + d;
+        dst_packed[v_off + dst_i] = v[src_i];
+        return;
+    }
+    const int64_t idx_gb = idx_v - n_v;
+    if (idx_gb < n_gb) {
+        dst_packed[g_off + idx_gb] = g[idx_gb];
+        dst_packed[b_off + idx_gb] = beta_in[idx_gb];
+    }
+}
+
 static void delta_net_f32_cuda(
     const float * q,
     const float * k,
@@ -429,7 +486,8 @@ static void delta_net_f32_cuda(
     size_t vnb1, size_t vnb2, size_t vnb3,
     const int device_id,
     const int cc, // compute capability (e.g., 890 for SM 8.9, 1200 for SM 12.0)
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int64_t qk_stride_head_override = 0) {
     GGML_UNUSED(device_id);
     GGML_UNUSED(cc);
 
@@ -441,24 +499,24 @@ static void delta_net_f32_cuda(
     const int num_blocks = n_seqs * n_heads * (head_dim/WARP_SIZE);
     const size_t smem_size = 2 * head_dim * sizeof(float);
 
-    if (n_tokens <= 8) {
+    if (n_tokens <= 16) {
         constexpr int threads_per_block = 256;
         if (head_dim == 64) {
             delta_net_recurrent_f32<64, threads_per_block><<<num_blocks, threads_per_block, smem_size, stream>>>(
-                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3);
+                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3, qk_stride_head_override);
         } else {
             delta_net_recurrent_f32<128, threads_per_block><<<num_blocks, threads_per_block, smem_size, stream>>>(
-                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3);
+                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3, qk_stride_head_override);
         }
     } else {
         constexpr int threads_per_block = 128;
         constexpr int tile = 8;
         if (head_dim == 64) {
             delta_net_tiled_f32<64, threads_per_block, tile><<<num_blocks, threads_per_block, 0, stream>>>(
-                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3);
+                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3, qk_stride_head_override);
         } else {
             delta_net_tiled_f32<128, threads_per_block, tile><<<num_blocks, threads_per_block, 0, stream>>>(
-                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3);
+                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3, qk_stride_head_override);
         }
     }
 
@@ -526,6 +584,34 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int device_id = ctx.device;
     const int cc = ggml_cuda_info().devices[device_id].cc;
 
+    // in-VRAM replay path: snapshot S_0 before in-place overwrite (src7 == src5) and pack inputs on GPU
+    bool is_replay = false;
+    if (src6 && src6->extra && n_tokens > 1) {
+        const uint32_t magic = *(const uint32_t *) src6->extra;
+        if (magic == GGML_PER_STEP_REPLAY_MAGIC) {
+            const auto * rm = (const struct ggml_per_step_replay_meta *) src6->extra;
+            GGML_ASSERT(n_seqs == 1);
+            GGML_ASSERT(n_tokens - 1 <= rm->max_save_tokens);
+            GGML_ASSERT(head_dim == rm->head_dim && n_heads == rm->n_heads && n_heads_kq == rm->n_heads_kq);
+            GGML_ASSERT(repeat_type == rm->repeat_type);
+            const size_t state_bytes = (size_t) state_size * sizeof(float);
+            CUDA_CHECK(cudaMemcpyAsync(rm->s0_gpu, src5->data, state_bytes, cudaMemcpyDeviceToDevice, ctx.stream()));
+            const int64_t n_save = n_tokens - 1;
+            const int64_t n_work = head_dim * n_save * n_heads_kq + head_dim * n_save * n_heads + n_heads * n_save;
+            constexpr int pack_bs = 256;
+            const int pack_blocks = (int) ((n_work + pack_bs - 1) / pack_bs);
+            delta_net_pack_inputs_f32<<<pack_blocks, pack_bs, 0, ctx.stream()>>>(
+                    (const float *) src0->data, (const float *) src1->data, (const float *) src2->data,
+                    (const float *) src3->data, (const float *) src4->data,
+                    rm->inputs_gpu,
+                    head_dim, n_tokens, n_save, rm->max_save_tokens,
+                    n_heads, n_heads_kq,
+                    src2->nb[1] / sizeof(float), src2->nb[2] / sizeof(float));
+            CUDA_CHECK(cudaGetLastError());
+            is_replay = true;
+        }
+    }
+
     delta_net_f32_cuda(
         (const float *)src0->data,
         (const float *)src1->data,
@@ -535,10 +621,57 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         (const float *)src5->data,
         (float *)dst->data,
         src7 ? (float *)src7->data : (float *)dst->data + output_size,
-        src6 ? (float *)src6->data : nullptr,
+        (src6 && !is_replay) ? (float *)src6->data : nullptr,
         head_dim, n_tokens, n_heads, gqa_ratio, repeat_type, n_seqs,
         src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
         device_id, cc,
         ctx.stream());
 
+    // mirror staged checkpoints async to pinned host ring
+    if (src6 && src6->extra && !is_replay && n_tokens > 1) {
+        const auto * mirror = (const struct ggml_per_step_host_mirror *) src6->extra;
+        if (mirror->magic == GGML_PER_STEP_HOST_MIRROR_MAGIC && mirror->host_dst != nullptr) {
+            const size_t copy_bytes = (size_t) (n_tokens - 1) * (size_t) state_size * sizeof(float);
+            GGML_ASSERT(copy_bytes <= mirror->max_bytes);
+            if (copy_bytes > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(mirror->host_dst, src6->data, copy_bytes, cudaMemcpyDeviceToHost, ctx.stream()));
+            }
+        }
+    }
+
+}
+
+bool ggml_cuda_delta_net_replay_restore(ggml_backend_cuda_context & ctx, void * ssm_dst, const void * replay_meta, int n_replay) {
+    if (!ssm_dst || !replay_meta || n_replay <= 0) {
+        return false;
+    }
+    const auto * rm = (const struct ggml_per_step_replay_meta *) replay_meta;
+    if (rm->magic != GGML_PER_STEP_REPLAY_MAGIC || n_replay > rm->max_save_tokens ||
+            !rm->s0_gpu || !rm->inputs_gpu || !rm->scratch_out_gpu) {
+        return false;
+    }
+    ggml_cuda_set_device(ctx.device);
+    const int64_t hd = rm->head_dim;
+    const int64_t ms = rm->max_save_tokens;
+    const int64_t nh = rm->n_heads;
+    const int64_t nk = rm->n_heads_kq;
+    const int64_t qk_stride_head = hd * ms;
+    const float * q_ptr = rm->inputs_gpu;
+    const float * k_ptr = q_ptr + qk_stride_head * nk;
+    const float * v_ptr = k_ptr + qk_stride_head * nk;
+    const float * g_ptr = v_ptr + qk_stride_head * nh;
+    const float * b_ptr = g_ptr + nh * ms;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    delta_net_f32_cuda(
+            q_ptr, k_ptr, v_ptr, g_ptr, b_ptr,
+            rm->s0_gpu,
+            rm->scratch_out_gpu,
+            (float *) ssm_dst,
+            nullptr,
+            hd, (int64_t) n_replay, nh, nh / nk, rm->repeat_type, 1,
+            (size_t) hd, (size_t) qk_stride_head, (size_t) (qk_stride_head * nh),
+            ctx.device, cc,
+            ctx.stream(),
+            qk_stride_head);
+    return true;
 }

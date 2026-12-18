@@ -2,6 +2,7 @@
 #include "../llama-model.h"
 #include "../llama-context.h"
 #include "../llama-delta-net.h"
+#include "../llama-moe-cache.h"
 
 ggml_cgraph * llm_build_context::build_qwen35moe() {
 
@@ -38,9 +39,76 @@ ggml_cgraph * llm_build_context::build_qwen35moe() {
         float KQ_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
         const int n_transformer_layers = n_layer - hparams.nextn_predict_layers;
-        for (int il = 0; il < n_transformer_layers; ++il) {
+        // chunk DeltaNet + full-attn inside the layer during streaming prefill (N > C)
+        // so compute scratch stays O(C) and big prompts still fit in one pass over the layers
+        const int64_t attn_chunk = (lctx.moe_cache && cparams.flash_attn && lctx.lora_adapters.empty() &&
+                model.split_mode != LLAMA_SPLIT_MODE_GRAPH && !lctx.cparams.mtp &&
+                delta.batch_shares_one_seq() && !delta.save_per_step_states)
+                ? (int64_t) lctx.moe_cache->prefill_chunk_size() : 0;
+        bool has_mid_reset = false;
+        if (attn_chunk > 0 && n_tokens > attn_chunk && batch.pos != nullptr) {
+            for (int64_t i = 1; i < n_tokens; ++i) {
+                if (batch.pos[i] == 0) { has_mid_reset = true; break; }
+            }
+        }
+        const bool use_attn_chunk = attn_chunk >= GGML_KQ_MASK_PAD && (attn_chunk % GGML_KQ_MASK_PAD == 0) &&
+                n_tokens > attn_chunk && !has_mid_reset;
+        const bool is_mrope = hparams.rope_type == LLAMA_ROPE_TYPE_MROPE || hparams.rope_type == LLAMA_ROPE_TYPE_IMROPE;
+        const int64_t kv_pad = llama_kv_cache::get_padding(flash_attn);
+        const bool can_trim_kv = !kv_self.cells_disordered && cparams.n_seq_max == 1 &&
+                (kv_head + n_tokens <= n_kv);
+        const llm_build_cb chunk_noop_cb = [](ggml_tensor *, const char *, int) {};
 
-            if (hparams.is_recurrent(il)) {
+        for (int il = 0; il < n_transformer_layers; ++il) {
+            const bool last_out_slice = (il == n_transformer_layers - 1 && !lctx.cparams.mtp && inp_out_ids != nullptr);
+            if (use_attn_chunk) {
+                ggml_tensor * attn_out = nullptr;
+                if (hparams.is_recurrent(il)) {
+                    for (int64_t off = 0; off < n_tokens; off += attn_chunk) {
+                        const int64_t len = std::min<int64_t>(attn_chunk, n_tokens - off);
+                        ggml_tensor * inp_c = ggml_view_2d(ctx0, inpL, n_embd, len,
+                                inpL->nb[1], (size_t) off * inpL->nb[1]);
+                        ggml_tensor * seq_c = ggml_view_2d(ctx0, lctx.inp_s_seq_qnext, 1, len,
+                                lctx.inp_s_seq_qnext->nb[1], (size_t) off * lctx.inp_s_seq_qnext->nb[1]);
+                        const bool reset_c = (off == 0) && (batch.pos != nullptr && batch.pos[0] == 0);
+                        ggml_tensor * out_c = delta.build_layer_attn_linear_core(ctx0, gf, inp_c, seq_c, nullptr,
+                                delta.state_slot(0), reset_c, il, chunk_noop_cb, false);
+                        attn_out = attn_out ? ggml_concat(ctx0, attn_out, out_c, 1) : out_c;
+                        ggml_build_forward_expand(gf, attn_out);
+                    }
+                } else {
+                    const int64_t orig_n_tokens = n_tokens;
+                    const int32_t orig_kv_head  = kv_head;
+                    const int64_t orig_n_kv     = n_kv;
+                    for (int64_t off = 0; off < orig_n_tokens; off += attn_chunk) {
+                        const int64_t len = std::min<int64_t>(attn_chunk, orig_n_tokens - off);
+                        ggml_tensor * inp_c = ggml_view_2d(ctx0, inpL, n_embd, len,
+                                inpL->nb[1], (size_t) off * inpL->nb[1]);
+                        ggml_tensor * pos_c = is_mrope
+                                ? ggml_reshape_1d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, inp_pos, len, 4,
+                                        (size_t) orig_n_tokens * inp_pos->nb[0], (size_t) off * inp_pos->nb[0])), len * 4)
+                                : ggml_view_1d(ctx0, inp_pos, len, (size_t) off * inp_pos->nb[0]);
+                        const int64_t n_kv_c = can_trim_kv
+                                ? std::min<int64_t>(orig_n_kv, (int64_t) GGML_PAD(orig_kv_head + off + len, kv_pad))
+                                : orig_n_kv;
+                        const int64_t pad_len = GGML_PAD(len, GGML_KQ_MASK_PAD);
+                        ggml_tensor * mask_c = ggml_view_2d(ctx0, KQ_mask, n_kv_c, pad_len,
+                                KQ_mask->nb[1], (size_t) off * KQ_mask->nb[1]);
+                        n_tokens = len;
+                        kv_head  = orig_kv_head + (int32_t) off;
+                        n_kv     = n_kv_c;
+                        ggml_tensor * out_c = build_std_attention(gf, model.layers[il].attn_norm, inp_c, pos_c,
+                                nullptr, nullptr, mask_c, nullptr, nullptr, KQ_scale, 0.0f, 0, il,
+                                true, false, true, false, true);
+                        attn_out = attn_out ? ggml_concat(ctx0, attn_out, out_c, 1) : out_c;
+                        ggml_build_forward_expand(gf, attn_out);
+                    }
+                    n_tokens = orig_n_tokens;
+                    kv_head  = orig_kv_head;
+                    n_kv     = orig_n_kv;
+                }
+                cur = last_out_slice ? ggml_get_rows(ctx0, attn_out, inp_out_ids) : attn_out;
+            } else if (hparams.is_recurrent(il)) {
                 cur = delta.build_layer_attn_linear(ctx0, gf, inpL, il == n_transformer_layers - 1 && !lctx.cparams.mtp ? inp_out_ids : nullptr, il, cb);
             } else {
                 cur = build_std_attention(gf, model.layers[il].attn_norm, inpL, inp_pos,

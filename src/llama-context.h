@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-impl.h"
+#include "ggml-per-step-mirror.h"
 #include "llama-cparams.h"
 #include "llama-sampling.h"
 
@@ -11,6 +12,8 @@ struct llama_model;
 void llama_numa_free_kv_copies(struct llama_kv_cache & cache);
 #endif
 class llama_moe_cache;
+class llama_nvml_dvfs;
+class llama_kv_nvme_pager;
 
 #include <vector>
 #include <map>
@@ -191,10 +194,17 @@ struct llama_kv_cache {
     std::vector<ggml_backend_buffer_t> numa_preplaced_bufs;
 
 #endif
+    // separate full-attn KV buffer when nvme kv paging is on so we can actually free it without touching s_l
+    struct ggml_context *      attn_dedicated_ctx  = nullptr;
+    ggml_backend_buffer_t      attn_dedicated_buf  = nullptr;
+    ggml_backend_buffer_type_t attn_dedicated_buft = nullptr;
     size_t total_size() const {
         size_t size = 0;
         for (ggml_backend_buffer_t buf : bufs) {
             size += ggml_backend_buffer_get_size(buf);
+        }
+        if (attn_dedicated_buf) {
+            size += ggml_backend_buffer_get_size(attn_dedicated_buf);
         }
         return size;
     }
@@ -278,6 +288,14 @@ struct llama_kv_cache {
         std::vector<struct ggml_context *>   per_step_ctxs;
         std::vector<ggml_backend_buffer_t>   per_step_bufs;
 
+        // pinned-host DeltaNet per-step ring mirrors
+        bool per_step_is_host_ring = false;
+        std::vector<ggml_per_step_host_mirror> per_step_host_mirrors;
+
+        // in-VRAM DeltaNet replay state (S_0 + packed inputs)
+        bool per_step_is_replay = false;
+        std::vector<ggml_per_step_replay_meta> per_step_replay_metas;
+
         std::vector<struct ggml_context *>   shadow_ctxs;
         std::vector<ggml_backend_buffer_t>   shadow_bufs;
 
@@ -297,6 +315,10 @@ struct llama_kv_cache {
             }
             per_step_ctxs.clear();
             per_step_bufs.clear();
+            per_step_host_mirrors.clear();
+            per_step_is_host_ring = false;
+            per_step_replay_metas.clear();
+            per_step_is_replay = false;
             per_step_ssm.clear();
             per_step_conv.clear();
             per_step_ple.clear();
@@ -359,6 +381,8 @@ struct llama_kv_cache {
     // Per-step checkpoint: allocate, restore step k's full state (SSM + conv) to cache
     // n_threads: batch threads, used by --numa shard to place checkpoints by writer head range
     bool per_step_alloc(const llama_model & model, int max_tokens, int n_threads = 0);
+    bool per_step_alloc_replay(const llama_model & model, int max_tokens);
+    bool per_step_alloc_host_ring(const llama_model & model, int max_tokens);
     bool per_step_restore(ggml_backend_sched_t sched, llama_ckpt_data ckpt_type, int step, uint32_t slot);
 
     ~llama_kv_cache() {
@@ -370,6 +394,12 @@ struct llama_kv_cache {
         }
         for (ggml_backend_buffer_t buf : bufs) {
             ggml_backend_buffer_free(buf);
+        }
+        if (attn_dedicated_buf) {
+            ggml_backend_buffer_free(attn_dedicated_buf);
+        }
+        if (attn_dedicated_ctx) {
+            ggml_free(attn_dedicated_ctx);
         }
     }
 };
@@ -452,6 +482,8 @@ struct llama_context {
 
     std::vector<ggml_backend_t> backends;
     std::unique_ptr<llama_moe_cache> moe_cache;
+    std::unique_ptr<llama_nvml_dvfs> nvml_dvfs;
+    std::unique_ptr<llama_kv_nvme_pager> kv_pager;
 #ifdef GGML_USE_METAL
     ggml_backend_t backend_metal = nullptr;
 #endif
@@ -497,6 +529,8 @@ struct llama_context {
 
     // whether we are computing encoder output or decoder output
     bool is_encoding = false;
+    // set during speculative verification batches
+    bool spec_verify_active = false;
 
     // output of the encoder part of the encoder-decoder models
     std::vector<float> embd_enc;

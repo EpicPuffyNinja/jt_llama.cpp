@@ -1893,6 +1893,9 @@ bool llama_model_loader::load_all_data(
         GGML_ASSERT(weight != nullptr);
         GGML_ASSERT(weight->idx < files.size());
         const size_t n_size = ggml_nbytes(cur);
+        if (model && model->nvme_expert_locs.count(cur)) {
+            return n_size;
+        }
         const auto file = files.at(weight->idx)->clone();
 
         if (!weight->f8_scale.empty() || !weight->nvfp4_scale.empty() || weight->mxfp4_repack) {

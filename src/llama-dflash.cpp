@@ -15,6 +15,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 #include <vector>
@@ -72,11 +74,21 @@ bool llama_context::ensure_dflash_kv_cache_tensors(int32_t cross_ctx) {
             std::max<int32_t>(1, (int32_t) model.hparams.dflash_block_size),
             cparams.dflash_query_capacity);
     const int32_t target_cache_n_kv_total = GGML_PAD(target_cross_ctx + target_token_capacity, (int32_t) llama_kv_cache::get_padding(cparams.flash_attn));
-    const ggml_type target_cache_type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    ggml_type target_cache_type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
     const int32_t n_layer = model.hparams.n_layer;
     const int64_t n_embd_head_k = model.hparams.n_embd_head_k(0);
     const int64_t n_embd_head_v = model.hparams.n_embd_head_v(0);
     const int64_t n_head_kv = model.hparams.n_head_kv();
+    // optional dflash cross-attn KV quant (f16|q8_0|q4_0)
+    if (cparams.flash_attn && (n_embd_head_k % 32 == 0) && (n_embd_head_v % 32 == 0)) {
+        if (const char * env_kvt = std::getenv("JT_DFLASH_KV_TYPE"); env_kvt && *env_kvt) {
+            if (std::strcmp(env_kvt, "q8_0") == 0 || std::strcmp(env_kvt, "Q8_0") == 0) {
+                target_cache_type = GGML_TYPE_Q8_0;
+            } else if (std::strcmp(env_kvt, "q4_0") == 0 || std::strcmp(env_kvt, "Q4_0") == 0) {
+                target_cache_type = GGML_TYPE_Q4_0;
+            }
+        }
+    }
 
     if (dflash.kv.cache_ctx != nullptr &&
         (int32_t) dflash.kv.k_ctx_cache.size() == n_layer &&
@@ -173,9 +185,10 @@ bool llama_context::ensure_dflash_kv_cache_tensors(int32_t cross_ctx) {
             v_bytes += ggml_backend_buffer_get_size(dflash.kv.cache_bufs[i]);
         }
     }
-    LLAMA_LOG_INFO("%s: DFlash custom K/V cache bytes = %.2f MiB (K %.2f MiB, V %.2f MiB, cross_ctx %d, query_capacity %d, tail_capacity %d)\n",
+    LLAMA_LOG_INFO("%s: DFlash custom K/V cache bytes = %.2f MiB (type=%s, K %.2f MiB, V %.2f MiB, cross_ctx %d, query_capacity %d, tail_capacity %d)\n",
             __func__,
             (double) (k_bytes + v_bytes) / (1024.0 * 1024.0),
+            ggml_type_name(target_cache_type),
             (double) k_bytes / (1024.0 * 1024.0),
             (double) v_bytes / (1024.0 * 1024.0),
             target_cross_ctx, cparams.dflash_query_capacity, target_token_capacity);
@@ -471,7 +484,8 @@ bool llama_update_dflash_kv_cache(llama_context & lctx) {
     const int32_t update_rows = cache_plan.cache_up_to_date
             ? 0
         : (cache_plan.rebuild_cache ? n_rows : cache_plan.append_rows);
-    const size_t max_nodes = lctx.model.max_nodes((int) std::max<int32_t>(1, cross_ctx)) + 24 * lctx.model.hparams.n_layer;
+    const int32_t max_chunk = std::min<int32_t>(cross_ctx, 256);
+    const size_t max_nodes = lctx.model.max_nodes((int) std::max<int32_t>(1, max_chunk)) + 24 * lctx.model.hparams.n_layer;
     const size_t meta_size = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
     if (lctx.dflash.kv.cache_compute_meta.size() != meta_size) {
         lctx.dflash.kv.cache_compute_meta.resize(meta_size);
@@ -495,7 +509,7 @@ bool llama_update_dflash_kv_cache(llama_context & lctx) {
         }
 
         const int32_t saved_update_rows = lctx.dflash.kv.cache_update_rows;
-        lctx.dflash.kv.cache_update_rows = cross_ctx;
+        lctx.dflash.kv.cache_update_rows = max_chunk;
         ggml_cgraph * gf_reserve = llm_build_context::llama_build_graph_dflash_kv_cache(lctx);
         lctx.dflash.kv.cache_update_rows = saved_update_rows;
         if (gf_reserve == nullptr) {
@@ -531,92 +545,98 @@ bool llama_update_dflash_kv_cache(llama_context & lctx) {
             llama_reset_dflash_kv_cache_state(&lctx);
         }
 
-        const int32_t cache_write_start = lctx.dflash.kv.cache_write_pos;
-        lctx.dflash.kv.cache_update_rows = update_rows;
-        ggml_cgraph * gf_kv = nullptr;
-        const bool can_reuse_kv_graph = lctx.dflash.kv.cache_graph != nullptr &&
-                lctx.dflash.kv.cache_graph_rows == update_rows &&
-                (lctx.model.hparams.dflash_dsv4 ||
-                 lctx.dflash.kv.cache_graph_write_pos == lctx.dflash.kv.cache_write_pos);
-        if (can_reuse_kv_graph) {
-            gf_kv = lctx.dflash.kv.cache_graph;
-        } else {
-            clear_dflash_kv_graph(lctx);
-            gf_kv = llm_build_context::llama_build_graph_dflash_kv_cache(lctx);
-            const bool graph_inputs_ready = gf_kv != nullptr &&
-                    lctx.dflash.kv.cache_input_target_features != nullptr &&
-                    lctx.dflash.kv.cache_input_pos_ctx != nullptr &&
-                    (!lctx.model.hparams.dflash_dsv4 || lctx.dflash.kv.cache_input_rows != nullptr);
-            bool graph_allocated = false;
-            if (graph_inputs_ready) {
-                ggml_backend_sched_reset(lctx.dflash.kv.cache_sched);
-                graph_allocated = ggml_backend_sched_alloc_graph(lctx.dflash.kv.cache_sched, gf_kv);
-            }
-            if (!graph_inputs_ready || !graph_allocated) {
-                LLAMA_LOG_ERROR("%s: failed to build or allocate DFlash K/V cache graph (inputs_ready=%d allocated=%d)\n",
-                        __func__, graph_inputs_ready, graph_allocated);
-                clear_dflash_kv_graph(lctx);
-                return false;
-            }
-
-            lctx.dflash.kv.cache_graph = gf_kv;
-            lctx.dflash.kv.cache_graph_rows = update_rows;
-            lctx.dflash.kv.cache_graph_write_pos = lctx.dflash.kv.cache_write_pos;
-        }
-
-        ggml_backend_t kv_feature_backend = llama_backend_for_tensor(lctx, lctx.dflash.kv.cache_input_target_features);
-        if (kv_feature_backend != nullptr) {
-            ggml_backend_tensor_set_async(kv_feature_backend, lctx.dflash.kv.cache_input_target_features, update_src, 0, ggml_nbytes(lctx.dflash.kv.cache_input_target_features));
-        } else {
-            ggml_backend_tensor_set(lctx.dflash.kv.cache_input_target_features, update_src, 0, ggml_nbytes(lctx.dflash.kv.cache_input_target_features));
-        }
-
-        ggml_backend_t kv_pos_backend = llama_backend_for_tensor(lctx, lctx.dflash.kv.cache_input_pos_ctx);
-        if (kv_pos_backend != nullptr) {
-            ggml_backend_tensor_set_async(kv_pos_backend, lctx.dflash.kv.cache_input_pos_ctx, update_pos, 0, ggml_nbytes(lctx.dflash.kv.cache_input_pos_ctx));
-        } else {
-            ggml_backend_tensor_set(lctx.dflash.kv.cache_input_pos_ctx, update_pos, 0, ggml_nbytes(lctx.dflash.kv.cache_input_pos_ctx));
-        }
-        std::vector<int32_t> update_rows_idx;
-        if (lctx.model.hparams.dflash_dsv4) {
-            update_rows_idx.resize((size_t) update_rows);
-            for (int32_t i = 0; i < update_rows; ++i) {
-                update_rows_idx[(size_t) i] = (cache_write_start + i) % cross_ctx;
-            }
-            ggml_backend_t kv_rows_backend = llama_backend_for_tensor(lctx, lctx.dflash.kv.cache_input_rows);
-            if (kv_rows_backend != nullptr) {
-                ggml_backend_tensor_set_async(kv_rows_backend, lctx.dflash.kv.cache_input_rows,
-                        update_rows_idx.data(), 0, ggml_nbytes(lctx.dflash.kv.cache_input_rows));
-            } else {
-                ggml_backend_tensor_set(lctx.dflash.kv.cache_input_rows, update_rows_idx.data(), 0,
-                        ggml_nbytes(lctx.dflash.kv.cache_input_rows));
-            }
-        }
-        const ggml_status compute_status = llama_graph_compute_sched(
-                lctx, lctx.dflash.kv.cache_sched, gf_kv, lctx.cparams.n_threads);
-        ggml_backend_sched_synchronize(lctx.dflash.kv.cache_sched);
-        if (compute_status != GGML_STATUS_SUCCESS) {
-            LLAMA_LOG_ERROR("%s: DFlash K/V cache graph failed (status=%d)\n",
-                    __func__, (int) compute_status);
-            llama_reset_dflash_kv_cache_state(&lctx);
-            clear_dflash_kv_graph(lctx);
-            return false;
-        }
-
         if ((int32_t) lctx.dflash.kv.cache_pos.size() != cross_ctx) {
             lctx.dflash.kv.cache_pos.assign((size_t) cross_ctx, 0);
         }
         if ((int32_t) lctx.dflash.kv.cache_slot_valid.size() != cross_ctx) {
             lctx.dflash.kv.cache_slot_valid.assign((size_t) cross_ctx, 0);
         }
-        for (int32_t i = 0; i < update_rows; ++i) {
-            const int32_t slot = (cache_write_start + i) % cross_ctx;
-            lctx.dflash.kv.cache_pos[(size_t) slot] = update_pos[i];
-            lctx.dflash.kv.cache_slot_valid[(size_t) slot] = 1;
-        }
 
-        lctx.dflash.kv.cache_n_filled = std::min(cross_ctx, lctx.dflash.kv.cache_n_filled + update_rows);
-        lctx.dflash.kv.cache_write_pos = (lctx.dflash.kv.cache_write_pos + update_rows) % cross_ctx;
+        for (int32_t row_off = 0; row_off < update_rows; row_off += max_chunk) {
+            const int32_t chunk_rows = std::min<int32_t>(max_chunk, update_rows - row_off);
+            const float * chunk_src = update_src + (size_t) row_off * (size_t) width;
+            const llama_pos * chunk_pos = update_pos + row_off;
+            const int32_t cache_write_start = lctx.dflash.kv.cache_write_pos;
+            lctx.dflash.kv.cache_update_rows = chunk_rows;
+            ggml_cgraph * gf_kv = nullptr;
+            const bool can_reuse_kv_graph = lctx.dflash.kv.cache_graph != nullptr &&
+                    lctx.dflash.kv.cache_graph_rows == chunk_rows &&
+                    (lctx.model.hparams.dflash_dsv4 ||
+                     lctx.dflash.kv.cache_graph_write_pos == lctx.dflash.kv.cache_write_pos);
+            if (can_reuse_kv_graph) {
+                gf_kv = lctx.dflash.kv.cache_graph;
+            } else {
+                clear_dflash_kv_graph(lctx);
+                gf_kv = llm_build_context::llama_build_graph_dflash_kv_cache(lctx);
+                const bool graph_inputs_ready = gf_kv != nullptr &&
+                        lctx.dflash.kv.cache_input_target_features != nullptr &&
+                        lctx.dflash.kv.cache_input_pos_ctx != nullptr &&
+                        (!lctx.model.hparams.dflash_dsv4 || lctx.dflash.kv.cache_input_rows != nullptr);
+                bool graph_allocated = false;
+                if (graph_inputs_ready) {
+                    ggml_backend_sched_reset(lctx.dflash.kv.cache_sched);
+                    graph_allocated = ggml_backend_sched_alloc_graph(lctx.dflash.kv.cache_sched, gf_kv);
+                }
+                if (!graph_inputs_ready || !graph_allocated) {
+                    LLAMA_LOG_ERROR("%s: failed to build or allocate DFlash K/V cache graph (inputs_ready=%d allocated=%d)\n",
+                            __func__, graph_inputs_ready, graph_allocated);
+                    clear_dflash_kv_graph(lctx);
+                    return false;
+                }
+
+                lctx.dflash.kv.cache_graph = gf_kv;
+                lctx.dflash.kv.cache_graph_rows = chunk_rows;
+                lctx.dflash.kv.cache_graph_write_pos = lctx.dflash.kv.cache_write_pos;
+            }
+
+            ggml_backend_t kv_feature_backend = llama_backend_for_tensor(lctx, lctx.dflash.kv.cache_input_target_features);
+            if (kv_feature_backend != nullptr) {
+                ggml_backend_tensor_set_async(kv_feature_backend, lctx.dflash.kv.cache_input_target_features, chunk_src, 0, ggml_nbytes(lctx.dflash.kv.cache_input_target_features));
+            } else {
+                ggml_backend_tensor_set(lctx.dflash.kv.cache_input_target_features, chunk_src, 0, ggml_nbytes(lctx.dflash.kv.cache_input_target_features));
+            }
+
+            ggml_backend_t kv_pos_backend = llama_backend_for_tensor(lctx, lctx.dflash.kv.cache_input_pos_ctx);
+            if (kv_pos_backend != nullptr) {
+                ggml_backend_tensor_set_async(kv_pos_backend, lctx.dflash.kv.cache_input_pos_ctx, chunk_pos, 0, ggml_nbytes(lctx.dflash.kv.cache_input_pos_ctx));
+            } else {
+                ggml_backend_tensor_set(lctx.dflash.kv.cache_input_pos_ctx, chunk_pos, 0, ggml_nbytes(lctx.dflash.kv.cache_input_pos_ctx));
+            }
+            std::vector<int32_t> update_rows_idx;
+            if (lctx.model.hparams.dflash_dsv4) {
+                update_rows_idx.resize((size_t) chunk_rows);
+                for (int32_t i = 0; i < chunk_rows; ++i) {
+                    update_rows_idx[(size_t) i] = (cache_write_start + i) % cross_ctx;
+                }
+                ggml_backend_t kv_rows_backend = llama_backend_for_tensor(lctx, lctx.dflash.kv.cache_input_rows);
+                if (kv_rows_backend != nullptr) {
+                    ggml_backend_tensor_set_async(kv_rows_backend, lctx.dflash.kv.cache_input_rows,
+                            update_rows_idx.data(), 0, ggml_nbytes(lctx.dflash.kv.cache_input_rows));
+                } else {
+                    ggml_backend_tensor_set(lctx.dflash.kv.cache_input_rows, update_rows_idx.data(), 0,
+                            ggml_nbytes(lctx.dflash.kv.cache_input_rows));
+                }
+            }
+            const ggml_status compute_status = llama_graph_compute_sched(
+                    lctx, lctx.dflash.kv.cache_sched, gf_kv, lctx.cparams.n_threads);
+            ggml_backend_sched_synchronize(lctx.dflash.kv.cache_sched);
+            if (compute_status != GGML_STATUS_SUCCESS) {
+                LLAMA_LOG_ERROR("%s: DFlash K/V cache graph failed (status=%d)\n",
+                        __func__, (int) compute_status);
+                llama_reset_dflash_kv_cache_state(&lctx);
+                clear_dflash_kv_graph(lctx);
+                return false;
+            }
+
+            for (int32_t i = 0; i < chunk_rows; ++i) {
+                const int32_t slot = (cache_write_start + i) % cross_ctx;
+                lctx.dflash.kv.cache_pos[(size_t) slot] = chunk_pos[i];
+                lctx.dflash.kv.cache_slot_valid[(size_t) slot] = 1;
+            }
+
+            lctx.dflash.kv.cache_n_filled = std::min(cross_ctx, lctx.dflash.kv.cache_n_filled + chunk_rows);
+            lctx.dflash.kv.cache_write_pos = (lctx.dflash.kv.cache_write_pos + chunk_rows) % cross_ctx;
+        }
         lctx.dflash.kv.cache_applied_window_version = lctx.dflash.target.version;
         lctx.dflash.kv.cache_valid = true;
         lctx.dflash.kv.cache_view_n_filled = lctx.dflash.kv.cache_n_filled;
@@ -794,5 +814,132 @@ bool llama_prepare_dflash_graph_inputs(
         }
     }
 
+    return true;
+}
+
+namespace {
+struct jt_dflash_kv_hdr {
+    char     magic[8]; // "JTDFKV01"
+    uint32_t version;  // 1
+    int32_t  cross_ctx;
+    int32_t  n_layer;
+    int32_t  cache_type;
+    int32_t  cache_write_pos;
+    int32_t  cache_n_filled;
+    uint64_t cache_applied_window_version;
+    int64_t  ne0;
+    int64_t  ne1;
+    int64_t  ne2;
+};
+} // namespace
+
+bool llama_dflash_save_kv_state_file(const struct llama_context * ctx, const char * path) {
+    if (ctx == nullptr || path == nullptr || !*path) {
+        return false;
+    }
+    const auto & kv = ctx->dflash.kv;
+    if (!kv.cache_valid || kv.k_ctx_cache.empty() || kv.k_ctx_cache.size() != kv.v_ctx_cache.size()) {
+        return false;
+    }
+    const ggml_tensor * k0 = kv.k_ctx_cache.front();
+    if (k0 == nullptr) {
+        return false;
+    }
+    FILE * fp = std::fopen(path, "wb");
+    if (!fp) {
+        return false;
+    }
+    jt_dflash_kv_hdr hdr = {};
+    std::memcpy(hdr.magic, "JTDFKV01", 8);
+    hdr.version = 1;
+    hdr.cross_ctx = (int32_t) kv.cache_pos.size();
+    hdr.n_layer = (int32_t) kv.k_ctx_cache.size();
+    hdr.cache_type = (int32_t) k0->type;
+    hdr.cache_write_pos = kv.cache_write_pos;
+    hdr.cache_n_filled = kv.cache_n_filled;
+    hdr.cache_applied_window_version = kv.cache_applied_window_version;
+    hdr.ne0 = k0->ne[0];
+    hdr.ne1 = k0->ne[1];
+    hdr.ne2 = k0->ne[2];
+    bool ok = std::fwrite(&hdr, sizeof(hdr), 1, fp) == 1;
+    if (ok && !kv.cache_pos.empty()) {
+        ok = std::fwrite(kv.cache_pos.data(), sizeof(llama_pos), kv.cache_pos.size(), fp) == kv.cache_pos.size();
+    }
+    if (ok && !kv.cache_slot_valid.empty()) {
+        ok = std::fwrite(kv.cache_slot_valid.data(), sizeof(uint8_t), kv.cache_slot_valid.size(), fp) == kv.cache_slot_valid.size();
+    }
+    std::vector<uint8_t> tmp;
+    for (int32_t il = 0; ok && il < hdr.n_layer; ++il) {
+        const size_t kb = ggml_nbytes(kv.k_ctx_cache[il]);
+        const size_t vb = ggml_nbytes(kv.v_ctx_cache[il]);
+        tmp.resize(std::max(kb, vb));
+        ggml_backend_tensor_get(kv.k_ctx_cache[il], tmp.data(), 0, kb);
+        ok = std::fwrite(tmp.data(), 1, kb, fp) == kb;
+        if (ok) {
+            ggml_backend_tensor_get(kv.v_ctx_cache[il], tmp.data(), 0, vb);
+            ok = std::fwrite(tmp.data(), 1, vb, fp) == vb;
+        }
+    }
+    std::fclose(fp);
+    return ok;
+}
+
+bool llama_dflash_load_kv_state_file(struct llama_context * ctx, const char * path) {
+    if (ctx == nullptr || path == nullptr || !*path) {
+        return false;
+    }
+    FILE * fp = std::fopen(path, "rb");
+    if (!fp) {
+        return false;
+    }
+    jt_dflash_kv_hdr hdr = {};
+    if (std::fread(&hdr, sizeof(hdr), 1, fp) != 1 ||
+            std::memcmp(hdr.magic, "JTDFKV01", 8) != 0 ||
+            hdr.version != 1 || hdr.cross_ctx <= 0 || hdr.n_layer <= 0) {
+        std::fclose(fp);
+        return false;
+    }
+    if (!ctx->ensure_dflash_kv_cache_tensors(hdr.cross_ctx)) {
+        std::fclose(fp);
+        return false;
+    }
+    auto & kv = ctx->dflash.kv;
+    if ((int32_t) kv.k_ctx_cache.size() != hdr.n_layer ||
+            (int32_t) kv.cache_pos.size() != hdr.cross_ctx ||
+            (int32_t) kv.k_ctx_cache.front()->type != hdr.cache_type ||
+            kv.k_ctx_cache.front()->ne[0] != hdr.ne0 ||
+            kv.k_ctx_cache.front()->ne[1] != hdr.ne1 ||
+            kv.k_ctx_cache.front()->ne[2] != hdr.ne2) {
+        std::fclose(fp);
+        return false;
+    }
+    bool ok = std::fread(kv.cache_pos.data(), sizeof(llama_pos), (size_t) hdr.cross_ctx, fp) == (size_t) hdr.cross_ctx &&
+              std::fread(kv.cache_slot_valid.data(), sizeof(uint8_t), (size_t) hdr.cross_ctx, fp) == (size_t) hdr.cross_ctx;
+    std::vector<uint8_t> tmp;
+    for (int32_t il = 0; ok && il < hdr.n_layer; ++il) {
+        const size_t kb = ggml_nbytes(kv.k_ctx_cache[il]);
+        const size_t vb = ggml_nbytes(kv.v_ctx_cache[il]);
+        tmp.resize(std::max(kb, vb));
+        ok = std::fread(tmp.data(), 1, kb, fp) == kb;
+        if (ok) {
+            ggml_backend_tensor_set(kv.k_ctx_cache[il], tmp.data(), 0, kb);
+            ok = std::fread(tmp.data(), 1, vb, fp) == vb;
+            if (ok) {
+                ggml_backend_tensor_set(kv.v_ctx_cache[il], tmp.data(), 0, vb);
+            }
+        }
+    }
+    std::fclose(fp);
+    if (!ok) {
+        llama_reset_dflash_kv_cache_state(ctx);
+        return false;
+    }
+    kv.cache_write_pos = hdr.cache_write_pos;
+    kv.cache_n_filled = hdr.cache_n_filled;
+    kv.cache_applied_window_version = hdr.cache_applied_window_version;
+    kv.cache_valid = true;
+    kv.cache_view_write_pos = hdr.cache_write_pos;
+    kv.cache_view_n_filled = hdr.cache_n_filled;
+    kv.cache_view_valid = true;
     return true;
 }

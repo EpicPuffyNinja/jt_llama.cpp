@@ -780,6 +780,20 @@ struct llama_model {
 
     bool up_gate_repacked = false;
 
+    // deferred NVMe expert descriptors (skip mmap when JT_NVME_TIER=1)
+    struct nvme_expert_loc {
+        uint16_t file_idx  = 0;
+        size_t   file_offs = 0;
+        size_t   nbytes    = 0;
+        size_t   stride    = 0;
+        int64_t  n_expert  = 0;
+    };
+    std::vector<std::string> nvme_file_paths;
+    std::unordered_map<const struct ggml_tensor *, nvme_expert_loc> nvme_expert_locs;
+    ggml_backend_buffer_t nvme_sentinel_buf = nullptr;
+
+    bool has_nvme_experts() const { return !nvme_expert_locs.empty(); }
+
     ~llama_model();
 
     size_t max_nodes(int n_tokens) const {

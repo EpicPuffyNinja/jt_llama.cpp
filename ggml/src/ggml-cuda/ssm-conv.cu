@@ -1,4 +1,5 @@
 #include "ssm-conv.cuh"
+#include "ggml-per-step-mirror.h"
 
 #define CUDA_SSM_CONV_BLOCK_SIZE 256
 
@@ -528,6 +529,17 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                         dst_x, (float *)src4->data,
                         nc, nr, n_t,
                         src0_s0, src0_s1, src1_s1);
+            }
+            // mirror staged conv checkpoints to pinned host ring
+            if (src4->extra) {
+                const auto * mirror = (const struct ggml_per_step_host_mirror *) src4->extra;
+                if (mirror->magic == GGML_PER_STEP_HOST_MIRROR_MAGIC && mirror->host_dst != nullptr) {
+                    const size_t copy_bytes = (size_t) (nc - 1) * (size_t) nr * (size_t) n_t * sizeof(float);
+                    GGML_ASSERT(copy_bytes <= mirror->max_bytes);
+                    if (copy_bytes > 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(mirror->host_dst, src4->data, copy_bytes, cudaMemcpyDeviceToHost, ctx.stream()));
+                    }
+                }
             }
         } else {
             if (nc == 4) {

@@ -4,6 +4,7 @@
 #include "llama-model.h"
 #include "llama-context.h"
 #include "llama-moe-cache.h"
+#include "llama-kv-nvme-pager.h"
 #include "llama-moe-cache-policy.h"
 #include "llama-delta-net.h"
 
@@ -1948,6 +1949,14 @@ llm_expert_gating_func_type   gating_op,
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
+    // optional cache-biased router nudge on decode (only shifts selection_probs, not actual weights)
+    if (lctx.moe_cache && selected_experts == nullptr) {
+        if (ggml_tensor * cache_bias = lctx.moe_cache->get_router_bias(il, n_tokens)) {
+            selection_probs = ggml_add(ctx, selection_probs, cache_bias);
+            cb(selection_probs, "ffn_moe_probs_cache_biased", il);
+        }
+    }
+
     // llama4 doesn't have exp_probs_b, and sigmoid is only used after top_k
     // see: https://github.com/meta-llama/llama-models/blob/699a02993512fb36936b1b0741e13c06790bcf98/models/llama4/moe.py#L183-L198
     if (lctx.model.arch == LLM_ARCH_LLAMA4) {
@@ -2026,6 +2035,256 @@ llm_expert_gating_func_type   gating_op,
     ggml_tensor * share_gpu_bias_ids = cache_lookup.share_gpu_bias_ids;
     ggml_tensor * share_cpu_bias_ids = cache_lookup.share_cpu_bias_ids;
     bool share_ids_ready = cache_lookup.share_ids_ready;
+
+    // when routed experts run on CPU without a GPU moe_cache split, tag the shared-expert subgraph
+    // with 0xfe so the scheduler overlaps it on CUDA while CPU chews through routed experts
+    if (!share_ids_ready && !cache_ids && graph && llm_moe_cache_detail::overlap_extra() != nullptr) {
+        const int n_before = graph->n_nodes;
+        ggml_build_forward_expand(graph, llm_moe_cache_detail::overlap_extra());
+        for (int k = n_before; k < graph->n_nodes; ++k) {
+            const enum ggml_op op = graph->nodes[k]->op;
+            if (op != GGML_OP_NONE && op != GGML_OP_VIEW && op != GGML_OP_RESHAPE &&
+                op != GGML_OP_PERMUTE && op != GGML_OP_TRANSPOSE) {
+                graph->nodes[k]->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xfe;
+                break;
+            }
+        }
+        llm_moe_cache_detail::overlap_extra() = nullptr;
+    }
+
+    // During spec verification on CPU-offloaded MoE layers, cap the unique expert union across
+    // draft tokens (t >= 1) to JT_SPEC_UNION_BUDGET. Always leave t = 0 untouched so the base
+    // token distribution stays exact; pruned slots get -1 and remaining weights are renormalized.
+    {
+        struct jt_union_cfg {
+            int   budget;
+            int   min_k;
+            float gamma;
+            bool  debug;
+            int64_t n_expert;
+        };
+        static const int env_budget = []() {
+            const char * v = std::getenv("JT_SPEC_UNION_BUDGET");
+            return (v && v[0] != '\0') ? std::atoi(v) : 0;
+        }();
+        static const int env_min_k = []() {
+            const char * v = std::getenv("JT_SPEC_UNION_MIN_K");
+            return (v && v[0] != '\0') ? std::max(1, std::atoi(v)) : 2;
+        }();
+        static const float env_gamma = []() {
+            const char * v = std::getenv("JT_SPEC_UNION_GAMMA");
+            float g = (v && v[0] != '\0') ? std::strtof(v, nullptr) : 0.85f;
+            return (g > 0.0f && g <= 1.0f) ? g : 0.85f;
+        }();
+        static const bool env_debug = []() {
+            const char * v = std::getenv("JT_SPEC_UNION_DEBUG");
+            return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
+        }();
+
+        auto is_host_buf = [](const ggml_tensor * t) {
+            return t != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer);
+        };
+        const bool host_routed_moe = is_host_buf(up_gate_exps) || is_host_buf(up_exps) || is_host_buf(down_exps);
+
+        if (env_budget > 0 && lctx.spec_verify_active && n_tokens > 1 &&
+                !cache_ids && !share_ids_ready && host_routed_moe &&
+                lctx.backend_cpu != nullptr && !weight_before_ffn && n_expert <= 2048) {
+            static jt_union_cfg cfg;
+            cfg.budget   = env_budget;
+            cfg.min_k    = env_min_k;
+            cfg.gamma    = env_gamma;
+            cfg.debug    = env_debug;
+            cfg.n_expert = n_expert;
+
+            auto prune_ids_fn = [](struct ggml_tensor * dst, const struct ggml_tensor * a,
+                    const struct ggml_tensor * b, int ith, int nth, void * userdata) {
+                GGML_UNUSED(nth);
+                if (ith != 0) return;
+                const auto * c = (const jt_union_cfg *) userdata;
+                const int64_t K = a->ne[0];
+                const int64_t T = a->ne[1];
+                const int64_t ne = c->n_expert;
+                const bool w_is_3d = (b->ne[0] == 1 && b->ne[1] == K);
+
+                auto get_id = [&](int64_t t, int64_t k) -> int32_t {
+                    return *(const int32_t *)((const char *)a->data + (size_t)t * a->nb[1] + (size_t)k * a->nb[0]);
+                };
+                auto set_id = [&](int64_t t, int64_t k, int32_t v) {
+                    *(int32_t *)((char *)dst->data + (size_t)t * dst->nb[1] + (size_t)k * dst->nb[0]) = v;
+                };
+                auto get_w = [&](int64_t t, int64_t k) -> float {
+                    if (w_is_3d) {
+                        return *(const float *)((const char *)b->data + (size_t)t * b->nb[2] + (size_t)k * b->nb[1]);
+                    }
+                    return *(const float *)((const char *)b->data + (size_t)t * b->nb[1] + (size_t)k * b->nb[0]);
+                };
+
+                uint8_t in_union[2048];
+                float   score[2048];
+                std::memset(in_union, 0, (size_t)ne);
+                std::memset(score, 0, (size_t)ne * sizeof(float));
+
+                // keep t=0 untouched
+                int u_count = 0;
+                for (int64_t k = 0; k < K; ++k) {
+                    const int32_t e = get_id(0, k);
+                    set_id(0, k, e);
+                    if (e >= 0 && e < ne && !in_union[e]) {
+                        in_union[e] = 1;
+                        ++u_count;
+                    }
+                }
+
+                // gather candidates from draft positions t >= 1 with positional decay
+                int32_t cands[2048];
+                int n_cands = 0;
+                uint8_t seen_cand[2048];
+                std::memset(seen_cand, 0, (size_t)ne);
+
+                float pos_decay = 1.0f;
+                for (int64_t t = 1; t < T; ++t) {
+                    pos_decay *= c->gamma;
+                    for (int64_t k = 0; k < K; ++k) {
+                        const int32_t e = get_id(t, k);
+                        if (e < 0 || e >= ne || in_union[e]) continue;
+                        if (!seen_cand[e]) {
+                            seen_cand[e] = 1;
+                            cands[n_cands++] = e;
+                        }
+                        const float wk = get_w(t, k);
+                        score[e] += pos_decay * (wk > 0.0f ? wk : 0.0f);
+                    }
+                }
+
+                const int orig_unique = u_count + n_cands;
+                int pruned_unique = orig_unique;
+
+                if (orig_unique <= c->budget) {
+                    for (int64_t t = 1; t < T; ++t) {
+                        for (int64_t k = 0; k < K; ++k) {
+                            set_id(t, k, get_id(t, k));
+                        }
+                    }
+                } else {
+                    const int allow_extra = std::max(0, c->budget - u_count);
+                    if (allow_extra > 0 && n_cands > 0) {
+                        std::sort(cands, cands + n_cands, [&](int32_t x, int32_t y) {
+                            return score[x] > score[y];
+                        });
+                        const int take = std::min(allow_extra, n_cands);
+                        for (int i = 0; i < take; ++i) {
+                            in_union[cands[i]] = 1;
+                        }
+                    }
+
+                    uint8_t final_seen[2048];
+                    std::memset(final_seen, 0, (size_t)ne);
+                    pruned_unique = 0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        const int32_t e = get_id(0, k);
+                        if (e >= 0 && e < ne && !final_seen[e]) { final_seen[e] = 1; ++pruned_unique; }
+                    }
+
+                    const int target_min_k = std::min<int>(c->min_k, (int)K);
+                    for (int64_t t = 1; t < T; ++t) {
+                        uint8_t keep[64];
+                        int n_kept = 0;
+                        for (int64_t k = 0; k < K; ++k) {
+                            const int32_t e = get_id(t, k);
+                            const bool ok = (e >= 0 && e < ne && in_union[e]);
+                            keep[k] = ok ? 1 : 0;
+                            n_kept += ok ? 1 : 0;
+                        }
+                        while (n_kept < target_min_k) {
+                            int best_k = -1;
+                            float best_w = -1.0f;
+                            for (int64_t k = 0; k < K; ++k) {
+                                if (keep[k]) continue;
+                                const int32_t e = get_id(t, k);
+                                if (e < 0 || e >= ne) continue;
+                                const float wk = get_w(t, k);
+                                if (wk > best_w) { best_w = wk; best_k = (int)k; }
+                            }
+                            if (best_k < 0) break;
+                            keep[best_k] = 1;
+                            ++n_kept;
+                        }
+                        for (int64_t k = 0; k < K; ++k) {
+                            const int32_t e = keep[k] ? get_id(t, k) : -1;
+                            set_id(t, k, e);
+                            if (e >= 0 && e < ne && !final_seen[e]) { final_seen[e] = 1; ++pruned_unique; }
+                        }
+                    }
+                }
+
+                if (c->debug) {
+                    static uint64_t dbg_calls = 0;
+                    static uint64_t dbg_orig  = 0;
+                    static uint64_t dbg_kept  = 0;
+                    dbg_calls += 1;
+                    dbg_orig  += (uint64_t)orig_unique;
+                    dbg_kept  += (uint64_t)pruned_unique;
+                    if (dbg_calls % 2400 == 0) {
+                        std::fprintf(stderr, "[jt_union] calls=%llu T=%lld budget=%d avg_orig=%.2f avg_kept=%.2f (%.1f%% cut)\n",
+                                (unsigned long long)dbg_calls, (long long)T, c->budget,
+                                (double)dbg_orig / dbg_calls, (double)dbg_kept / dbg_calls,
+                                100.0 * (1.0 - (double)dbg_kept / std::max<double>(1.0, (double)dbg_orig)));
+                    }
+                }
+            };
+
+            auto renorm_w_fn = [](struct ggml_tensor * dst, const struct ggml_tensor * a,
+                    const struct ggml_tensor * b, int ith, int nth, void * userdata) {
+                GGML_UNUSED(nth);
+                GGML_UNUSED(userdata);
+                if (ith != 0) return;
+                const int64_t K = b->ne[0];
+                const int64_t T = b->ne[1];
+                const bool w_is_3d = (a->ne[0] == 1 && a->ne[1] == K);
+
+                auto get_id = [&](int64_t t, int64_t k) -> int32_t {
+                    return *(const int32_t *)((const char *)b->data + (size_t)t * b->nb[1] + (size_t)k * b->nb[0]);
+                };
+                auto get_w = [&](int64_t t, int64_t k) -> float {
+                    if (w_is_3d) return *(const float *)((const char *)a->data + (size_t)t * a->nb[2] + (size_t)k * a->nb[1]);
+                    return *(const float *)((const char *)a->data + (size_t)t * a->nb[1] + (size_t)k * a->nb[0]);
+                };
+                auto set_w = [&](int64_t t, int64_t k, float v) {
+                    if (w_is_3d) *(float *)((char *)dst->data + (size_t)t * dst->nb[2] + (size_t)k * dst->nb[1]) = v;
+                    else *(float *)((char *)dst->data + (size_t)t * dst->nb[1] + (size_t)k * dst->nb[0]) = v;
+                };
+
+                // copy t=0 verbatim
+                for (int64_t k = 0; k < K; ++k) {
+                    set_w(0, k, get_w(0, k));
+                }
+                for (int64_t t = 1; t < T; ++t) {
+                    float orig_sum = 0.0f;
+                    float kept_sum = 0.0f;
+                    for (int64_t k = 0; k < K; ++k) {
+                        const float wk = get_w(t, k);
+                        orig_sum += wk;
+                        if (get_id(t, k) >= 0) kept_sum += wk;
+                    }
+                    const float scale = (kept_sum > 1e-12f) ? (orig_sum / kept_sum) : 1.0f;
+                    for (int64_t k = 0; k < K; ++k) {
+                        set_w(t, k, (get_id(t, k) >= 0) ? (get_w(t, k) * scale) : 0.0f);
+                    }
+                }
+            };
+
+            ggml_tensor * pruned_ids = ggml_map_custom2(ctx, selected_experts, weights, prune_ids_fn, 1, &cfg);
+            cb(pruned_ids, "ffn_moe_topk_pruned", il);
+            ggml_backend_sched_set_tensor_backend(lctx.sched, pruned_ids, lctx.backend_cpu);
+
+            ggml_tensor * pruned_weights = ggml_map_custom2(ctx, weights, pruned_ids, renorm_w_fn, 1, nullptr);
+            cb(pruned_weights, "ffn_moe_weights_pruned", il);
+            ggml_backend_sched_set_tensor_backend(lctx.sched, pruned_weights, lctx.backend_cpu);
+
+            selected_experts = pruned_ids;
+            weights          = pruned_weights;
+        }
+    }
 
     cur = ggml_reshape_3d(ctx, cur, n_embd, 1, n_tokens);
 
@@ -2370,6 +2629,64 @@ llm_expert_gating_func_type   gating_op,
         if (!cache_ids) cached_up_gate = cached_up = cached_gate = cached_down = nullptr;
     }
 
+    // chunk streaming prefill inside the layer so one cache_lookup feeds all chunks
+    // while keeping MoE activation/MMQ scratch bounded to C tokens
+    const int64_t prefill_chunk = (cache_ids && lctx.moe_cache && graph) ? lctx.moe_cache->prefill_chunk_size() : 0;
+    const bool use_moe_chunk = prefill_chunk > 0 && n_tokens > prefill_chunk &&
+            !share_ids_ready && can_use_fmoe && !weight_before_ffn && !nt_experts &&
+            lctx.lora_adapters.empty() && lctx.cparams.fused_mmad &&
+            !up_gate_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b && !down_exps_s &&
+            cached_down != nullptr &&
+            (up_gate_exps ? (cached_up_gate != nullptr) :
+                (cached_up != nullptr && cached_gate != nullptr &&
+                 lctx.cparams.fused_moe_up_gate && up_exps->type == gate_exps->type)) &&
+            lctx.model.hadamard_rotation(up_exps) == nullptr &&
+            lctx.model.hadamard_rotation(gate_exps) == nullptr &&
+            lctx.model.hadamard_rotation(up_gate_exps) == nullptr &&
+            lctx.model.hadamard_rotation(down_exps) == nullptr;
+    if (use_moe_chunk) {
+        ggml_tensor * out_moe = nullptr;
+        for (int64_t off = 0; off < n_tokens; off += prefill_chunk) {
+            const int64_t len = std::min<int64_t>(prefill_chunk, n_tokens - off);
+            ggml_tensor * cur_c = ggml_view_3d(ctx, cur, n_embd, 1, len,
+                    cur->nb[1], cur->nb[2], (size_t) off * cur->nb[2]);
+            ggml_tensor * ids_c = ggml_view_2d(ctx, cache_ids, n_expert_used, len,
+                    cache_ids->nb[1], (size_t) off * cache_ids->nb[1]);
+            ggml_tensor * w_c = ggml_view_3d(ctx, weights, 1, n_expert_used, len,
+                    weights->nb[1], weights->nb[2], (size_t) off * weights->nb[2]);
+            ggml_tensor * par_c = nullptr;
+            if (up_gate_exps) {
+                if (type_op == LLM_FFN_SWIGLU_OAI || type_op == LLM_FFN_SITU) {
+                    par_c = ggml_moe_up_gate_ext(ctx, cached_up_gate, nullptr, cur_c, ids_c, nullptr, nullptr, fused_up_gate_op());
+                } else {
+                    par_c = ggml_moe_up_gate(ctx, cached_up_gate, nullptr, cur_c, ids_c,
+                            type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_GELU);
+                }
+            } else {
+                if (type_op == LLM_FFN_SWIGLU_OAI || type_op == LLM_FFN_SITU) {
+                    par_c = ggml_moe_up_gate_ext(ctx, cached_up, cached_gate, cur_c, ids_c, nullptr, nullptr, fused_up_gate_op());
+                } else {
+                    par_c = ggml_moe_up_gate(ctx, cached_up, cached_gate, cur_c, ids_c,
+                            type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_GELU);
+                }
+            }
+            set_fused_up_gate_params(par_c);
+            ggml_tensor * exp_c = ggml_mul_mat_id(ctx, cached_down, par_c, ids_c);
+            if (lctx.cparams.force_experts_offload_device) {
+                exp_c->op_params[11] = lctx.model.default_layer_device[il] + 1;
+            }
+            ggml_tensor * res_c = ggml_mul_multi_add(ctx, exp_c, w_c);
+            if (add_input) {
+                ggml_tensor * inp_c = ggml_view_2d(ctx, input, n_embd, len,
+                        input->nb[1], (size_t) off * input->nb[1]);
+                res_c = ggml_add(ctx, res_c, inp_c);
+            }
+            out_moe = out_moe ? ggml_concat(ctx, out_moe, res_c, 1) : res_c;
+            ggml_build_forward_expand(graph, out_moe);
+        }
+        return out_moe;
+    }
+
     ggml_tensor * par;
     if (can_use_fmoe && up_gate_exps && (!cache_ids || !up_gate_exps_b)) {
         auto hadamard_u = lctx.model.hadamard_rotation(up_exps);
@@ -2660,24 +2977,201 @@ llm_expert_gating_func_type   gating_op,
         auto the_gate_inp = gate_inp->extra ? ((ggml_split_tensor_t *)gate_inp->extra)->splits[lctx.model.main_gpu] : gate_inp;
         auto the_gate_inp_b = gate_inp_b ? gate_inp_b->extra ? ((ggml_split_tensor_t *)gate_inp_b->extra)->splits[lctx.model.main_gpu] : gate_inp_b : nullptr;
         auto the_exp_probs_b = exp_probs_b ? exp_probs_b->extra ? ((ggml_split_tensor_t *)exp_probs_b->extra)->splits[lctx.model.main_gpu] : exp_probs_b : nullptr;
-        //int n_before = graph->n_nodes;
-        auto routed_out = llm_build_moe_ffn(ctx, lctx, cur,
-                    the_gate_inp, the_gate_inp_b,
-                    up_exps,   up_exps_b,
-                    gate_exps, gate_exps_b,
-                    down_exps, down_exps_b,
-                    the_exp_probs_b,
-                    n_expert, n_expert_used,
-                    type_op, norm_w, scale_w, w_scale,
-                    gating_op, cb, il, graph, false, up_gate_exps, up_gate_exps_b);
+
+        // optional shared-expert-only bypass (JT_BYPASS_LAYERS): skips routed MoE & cache IO on listed layers
+        static const auto jt_bypass_mask = []() {
+            std::vector<uint8_t> mask(256, 0);
+            const char * env = std::getenv("JT_BYPASS_LAYERS");
+            if (!env || !*env) return mask;
+            const char * p = env;
+            while (*p) {
+                while (*p == ',' || *p == ' ' || *p == ';') ++p;
+                if (!*p) break;
+                char * end1 = nullptr;
+                long a = std::strtol(p, &end1, 10);
+                if (end1 == p) break;
+                long b = a;
+                if (*end1 == '-') {
+                    char * end2 = nullptr;
+                    b = std::strtol(end1 + 1, &end2, 10);
+                    p = end2;
+                } else {
+                    p = end1;
+                }
+                for (long l = std::max<long>(0, a); l <= std::min<long>(255, b); ++l) mask[(size_t) l] = 1;
+            }
+            return mask;
+        }();
+        static const bool jt_bypass_decode_only = []() {
+            const char * v = std::getenv("JT_BYPASS_DECODE_ONLY");
+            return v && *v && std::atoi(v) != 0;
+        }();
+        if (il >= 0 && il < 256 && jt_bypass_mask[(size_t) il] &&
+                (!jt_bypass_decode_only || input->ne[1] <= 16) &&
+                up_shexp && gate_shexp && down_shexp && !split_up_shexp) {
+            auto shared_out = llm_build_ffn(ctx, lctx, nullptr, cur,
+                    up_shexp,   up_b_shexp,   nullptr,
+                    gate_shexp, gate_b_shexp, nullptr,
+                    down_shexp, down_b_shexp, nullptr,
+                    nullptr, type_op_shexp, LLM_FFN_PAR, cb, il, graph);
+            cb(shared_out, "ffn_shexp_out", il);
+            if (shexp_gate) {
+                auto shared_gate = llm_build_lora_mm(lctx, ctx, shexp_gate, cur);
+                cb(shared_gate, "shared_expert_gate", il);
+                if (shared_gate->ne[1] == 1) {
+                    shared_out = ggml_fused_mul_unary(ctx, shared_gate, shared_out, GGML_UNARY_OP_SIGMOID);
+                } else {
+                    shared_gate = ggml_sigmoid(ctx, shared_gate);
+                    cb(shared_gate, "shared_expert_gate_sigmoid", il);
+                    shared_out = ggml_mul(ctx, shared_out, shared_gate);
+                }
+                cb(shared_out, "ffn_shexp_gated", il);
+            }
+            if (add_input) {
+                shared_out = ggml_add(ctx, shared_out, input);
+            }
+            if (add_extra) {
+                shared_out = ggml_add(ctx, shared_out, add_extra);
+            }
+            cb(shared_out, "ffn_out", il);
+            ggml_build_forward_expand(graph, shared_out);
+            return shared_out;
+        }
+
+        static const bool jt_overlap_shexp = []() {
+            const char * v = std::getenv("JT_OVERLAP_SHEXP");
+            if (!v || v[0] == '\0') return true;
+            return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+        }();
+        const bool host_routed = down_exps && down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer);
+        const bool gpu_shexp   = up_shexp && gate_shexp && down_shexp && !split_up_shexp &&
+                                 down_shexp->buffer && !ggml_backend_buffer_is_host(down_shexp->buffer);
+        const bool overlap_shexp = graph && host_routed && gpu_shexp &&
+                                   input->ne[1] < 32 && jt_overlap_shexp;
+
+        ggml_tensor * early_shared_out = nullptr;
+        if (overlap_shexp) {
+            // defer shared-expert expansion until right after router weights in llm_build_moe_ffn()
+            // so it lands in an overlapped GPU split ahead of CPU routed experts
+            early_shared_out = llm_build_ffn(ctx, lctx, nullptr, cur,
+                    up_shexp,   up_b_shexp,   nullptr,
+                    gate_shexp, gate_b_shexp, nullptr,
+                    down_shexp, down_b_shexp, nullptr,
+                    nullptr, type_op_shexp, LLM_FFN_PAR, cb, il, /*graph=*/nullptr);
+            cb(early_shared_out, "ffn_shexp_out", il);
+            if (shexp_gate) {
+                auto shared_gate = llm_build_lora_mm(lctx, ctx, shexp_gate, cur);
+                cb(shared_gate, "shared_expert_gate", il);
+                if (shared_gate->ne[1] == 1) {
+                    early_shared_out = ggml_fused_mul_unary(ctx, shared_gate, early_shared_out, GGML_UNARY_OP_SIGMOID);
+                } else {
+                    shared_gate = ggml_sigmoid(ctx, shared_gate);
+                    cb(shared_gate, "shared_expert_gate_sigmoid", il);
+                    early_shared_out = ggml_mul(ctx, early_shared_out, shared_gate);
+                }
+                cb(early_shared_out, "ffn_shexp_gated", il);
+            }
+            if (add_input) {
+                early_shared_out = ggml_add(ctx, early_shared_out, input);
+                cb(early_shared_out, "ffn_shexp_with_inp", il);
+            }
+        }
+
+        // lookahead router for layer il+1 piggybacks on layer il's router split so we can
+        // async-prefetch next layer's experts on copy stream while il runs MoE + il+1 runs attn.
+        // outputs raw F32 scores directly so host does fast top-(K+1) without GPU argsort overhead.
+        if (lctx.moe_cache && lctx.moe_cache->lookahead_graph_active()) {
+            lctx.moe_cache->set_lookahead(il, nullptr, 0);
+            const bool grouped_routing = lctx.cparams.grouped_expert_routing &&
+                    (lctx.model.arch == LLM_ARCH_BAILINGMOE2 || lctx.model.arch == LLM_ARCH_BAILINGMOE3);
+            if (graph && input->ne[1] >= 1 && input->ne[1] <= 16 &&
+                    lctx.cparams.mtp_op_type == MTP_OP_NONE &&
+                    lctx.lora_adapters.empty() && !grouped_routing &&
+                    lctx.model.arch != LLM_ARCH_LLAMA4 &&
+                    lctx.moe_cache->can_lookahead(il, il + 1) &&
+                    (size_t) (il + 1) < lctx.model.layers.size()) {
+                const auto & nl = lctx.model.layers[il + 1];
+                const bool gpu_ok = nl.ffn_gate_inp && !nl.ffn_gate_inp->extra &&
+                        nl.ffn_gate_inp->buffer && !ggml_backend_buffer_is_host(nl.ffn_gate_inp->buffer) &&
+                        nl.ffn_gate_inp->ne[0] == input->ne[0] && nl.ffn_gate_inp->ne[1] == n_expert &&
+                        (!nl.ffn_norm || (!nl.ffn_norm->extra && nl.ffn_norm->buffer && !ggml_backend_buffer_is_host(nl.ffn_norm->buffer))) &&
+                        (!nl.ffn_gate_inp_b || (!nl.ffn_gate_inp_b->extra && nl.ffn_gate_inp_b->buffer && !ggml_backend_buffer_is_host(nl.ffn_gate_inp_b->buffer))) &&
+                        (!nl.ffn_exp_probs_b || (!nl.ffn_exp_probs_b->extra && nl.ffn_exp_probs_b->buffer && !ggml_backend_buffer_is_host(nl.ffn_exp_probs_b->buffer)));
+                if (gpu_ok) {
+                    const llm_build_cb noop_cb = [](ggml_tensor *, const char *, int) {};
+                    ggml_tensor * la_cur = input;
+                    if (nl.ffn_norm) {
+                        la_cur = llm_build_norm(ctx, la_cur, lctx.model.hparams, nl.ffn_norm, nullptr, LLM_NORM_RMS, noop_cb, il + 1);
+                    }
+                    if (la_cur->type != GGML_TYPE_F32) {
+                        la_cur = ggml_cast(ctx, la_cur, GGML_TYPE_F32);
+                    }
+                    ggml_tensor * la_logits = ggml_mul_mat(ctx, nl.ffn_gate_inp, la_cur);
+                    if (nl.ffn_gate_inp_b) {
+                        la_logits = ggml_add(ctx, la_logits, nl.ffn_gate_inp_b);
+                    }
+                    ggml_tensor * la_sel = nullptr;
+                    if (nl.ffn_exp_probs_b == nullptr &&
+                            (gating_op == LLM_EXPERT_GATING_FUNC_SOFTMAX ||
+                             gating_op == LLM_EXPERT_GATING_FUNC_SIGMOID ||
+                             gating_op == LLM_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT ||
+                             gating_op == LLM_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS)) {
+                        // monotonic without bias, so raw logits keep the same rank order and margin scale
+                        la_sel = la_logits;
+                    } else {
+                        ggml_tensor * la_probs = nullptr;
+                        switch (gating_op) {
+                            case LLM_EXPERT_GATING_FUNC_SOFTMAX:             la_probs = ggml_soft_max(ctx, la_logits); break;
+                            case LLM_EXPERT_GATING_FUNC_SIGMOID:             la_probs = ggml_sigmoid(ctx, la_logits); break;
+                            case LLM_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT: la_probs = la_logits; break;
+                            case LLM_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS:  la_probs = ggml_sqrt_softplus(ctx, la_logits); break;
+                            default: break;
+                        }
+                        if (la_probs) {
+                            la_sel = nl.ffn_exp_probs_b ? ggml_add(ctx, la_probs, nl.ffn_exp_probs_b) : la_probs;
+                        }
+                    }
+                    if (la_sel) {
+                        if (!ggml_is_contiguous(la_sel)) {
+                            la_sel = ggml_cont(ctx, la_sel);
+                        }
+                        ggml_set_output(la_sel);
+                        if (ggml_backend_t cache_be = lctx.moe_cache->backend(il)) {
+                            ggml_backend_sched_set_tensor_backend(lctx.sched, la_sel, cache_be);
+                        }
+                        ggml_build_forward_expand(graph, la_sel);
+                        lctx.moe_cache->set_lookahead(il, la_sel, (int32_t) n_expert);
+                    }
+                }
+            }
+        }
+
+        ggml_tensor * routed_out = nullptr;
+        {
+            llm_moe_cache_detail::overlap_extra_scope shexp_scope(early_shared_out);
+            routed_out = llm_build_moe_ffn(ctx, lctx, cur,
+                        the_gate_inp, the_gate_inp_b,
+                        up_exps,   up_exps_b,
+                        gate_exps, gate_exps_b,
+                        down_exps, down_exps_b,
+                        the_exp_probs_b,
+                        n_expert, n_expert_used,
+                        type_op, norm_w, scale_w, w_scale,
+                        gating_op, cb, il, graph, false, up_gate_exps, up_gate_exps_b);
+        }
         cb(routed_out, "routed_out", il);
+
+        bool handled_add_extra = false;
+        if (early_shared_out != nullptr) {
+            cur = ggml_add(ctx, routed_out, early_shared_out);
+            cb(cur, "ffn_out", il);
+        } else {
         if (add_input) {
             routed_out = ggml_add(ctx, routed_out, input);
             cb(routed_out, "routed_out_with_inp", il);
         }
         ggml_build_forward_expand(graph, routed_out);
 
-        bool handled_add_extra = false;
         if (up_shexp && gate_shexp && down_shexp) {
             if (split_up_shexp) {
                 std::vector<ggml_tensor *> results(split_up_shexp->n_device, nullptr);
@@ -2746,23 +3240,49 @@ llm_expert_gating_func_type   gating_op,
                 cur = ggml_reduce(ctx, results.data(), split_up_shexp->n_device, GGML_OP_ADD);
                 cb(cur, "ffn_out", il);
             } else {
-                auto shared_out = llm_build_ffn(ctx, lctx, nullptr, cur,
-                        up_shexp,   up_b_shexp,   nullptr,
-                        gate_shexp, gate_b_shexp, nullptr,
-                        down_shexp, down_b_shexp, nullptr,
-                        nullptr, type_op_shexp, LLM_FFN_PAR, cb, il, graph);
-                cb(shared_out, "ffn_shexp_out", il);
-                if (shexp_gate) {
-                    auto shared_gate = llm_build_lora_mm(lctx, ctx, shexp_gate, cur);
-                    cb(shared_gate, "shared_expert_gate", il);
-                    if (shared_gate->ne[1] == 1) {
-                        shared_out = ggml_fused_mul_unary(ctx, shared_gate, shared_out, GGML_UNARY_OP_SIGMOID);
-                    } else {
-                        shared_gate = ggml_sigmoid(ctx, shared_gate);
-                        cb(shared_gate, "shared_expert_gate_sigmoid", il);
-                        shared_out = ggml_mul(ctx, shared_out, shared_gate);
+                const int64_t shexp_chunk = (lctx.moe_cache && graph && lctx.lora_adapters.empty())
+                        ? lctx.moe_cache->prefill_chunk_size() : 0;
+                ggml_tensor * shared_out = nullptr;
+                if (shexp_chunk > 0 && cur->ne[1] > shexp_chunk) {
+                    const int64_t n_tok_s = cur->ne[1];
+                    const llm_build_cb noop_cb = [](ggml_tensor *, const char *, int) {};
+                    for (int64_t off = 0; off < n_tok_s; off += shexp_chunk) {
+                        const int64_t len = std::min<int64_t>(shexp_chunk, n_tok_s - off);
+                        ggml_tensor * cur_c = ggml_view_2d(ctx, cur, cur->ne[0], len,
+                                cur->nb[1], (size_t) off * cur->nb[1]);
+                        ggml_tensor * sh_c = llm_build_ffn(ctx, lctx, nullptr, cur_c,
+                                up_shexp,   up_b_shexp,   nullptr,
+                                gate_shexp, gate_b_shexp, nullptr,
+                                down_shexp, down_b_shexp, nullptr,
+                                nullptr, type_op_shexp, LLM_FFN_PAR, noop_cb, il, graph);
+                        if (shexp_gate) {
+                            auto sg_c = llm_build_lora_mm(lctx, ctx, shexp_gate, cur_c);
+                            sg_c = ggml_sigmoid(ctx, sg_c);
+                            sh_c = ggml_mul(ctx, sh_c, sg_c);
+                        }
+                        shared_out = shared_out ? ggml_concat(ctx, shared_out, sh_c, 1) : sh_c;
+                        ggml_build_forward_expand(graph, shared_out);
                     }
-                    cb(shared_out, "ffn_shexp_gated", il);
+                    cb(shared_out, "ffn_shexp_out", il);
+                } else {
+                    shared_out = llm_build_ffn(ctx, lctx, nullptr, cur,
+                            up_shexp,   up_b_shexp,   nullptr,
+                            gate_shexp, gate_b_shexp, nullptr,
+                            down_shexp, down_b_shexp, nullptr,
+                            nullptr, type_op_shexp, LLM_FFN_PAR, cb, il, graph);
+                    cb(shared_out, "ffn_shexp_out", il);
+                    if (shexp_gate) {
+                        auto shared_gate = llm_build_lora_mm(lctx, ctx, shexp_gate, cur);
+                        cb(shared_gate, "shared_expert_gate", il);
+                        if (shared_gate->ne[1] == 1) {
+                            shared_out = ggml_fused_mul_unary(ctx, shared_gate, shared_out, GGML_UNARY_OP_SIGMOID);
+                        } else {
+                            shared_gate = ggml_sigmoid(ctx, shared_gate);
+                            cb(shared_gate, "shared_expert_gate_sigmoid", il);
+                            shared_out = ggml_mul(ctx, shared_out, shared_gate);
+                        }
+                        cb(shared_out, "ffn_shexp_gated", il);
+                    }
                 }
                 cur = ggml_add(ctx, routed_out, shared_out);
                 cb(cur, "ffn_out", il);
@@ -2770,6 +3290,7 @@ llm_expert_gating_func_type   gating_op,
         } else {
             cur = routed_out;
         }
+        } // end else (non-overlapped path)
         if (add_extra && !handled_add_extra) {
             if (add_extra->op == GGML_OP_REDUCE && add_extra->op_params[3] == 1) {
                 add_extra->op_params[3] = 0;
@@ -3614,6 +4135,9 @@ ggml_cgraph * llm_build_context::llama_build_graph(
                   bool   worst_case,
                   int    n_outputs) {
     const auto & model = lctx.model;
+    if (lctx.moe_cache && !worst_case && lctx.cparams.mtp_op_type == MTP_OP_NONE) {
+        lctx.moe_cache->clear_lookahead();
+    }
 
 #if IK_PRINT_TIMING
     auto tim1 = ggml_time_us();
@@ -4492,6 +5016,19 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
     }
     cb(Qcur, "Qcur_roped", il);
     cb(Kcur, "Kcur_roped", il);
+
+    // snapshot last-token Q for sparse nvme kv paging when enabled
+    if (lctx.kv_pager != nullptr && lctx.kv_pager->has_layer(il)) {
+        ggml_tensor * q_dst = lctx.kv_pager->q_snap_tensor(il);
+        if (q_dst != nullptr && Qcur->ne[0] == q_dst->ne[0] && Qcur->ne[1] == q_dst->ne[1]) {
+            ggml_tensor * q_last = (n_tokens == 1)
+                    ? ggml_reshape_2d(ctx0, Qcur, Qcur->ne[0], Qcur->ne[1])
+                    : ggml_view_2d(ctx0, Qcur, Qcur->ne[0], Qcur->ne[1], Qcur->nb[1],
+                            (size_t) (n_tokens - 1) * Qcur->nb[2]);
+            ggml_tensor * q_cpy = ggml_cpy(ctx0, ggml_cont(ctx0, q_last), q_dst);
+            ggml_build_forward_expand(gf, q_cpy);
+        }
+    }
 
     if (inp_attn_scale) {
         Qcur = ggml_mul(ctx0, Qcur, inp_attn_scale);

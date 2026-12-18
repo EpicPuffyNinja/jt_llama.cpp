@@ -979,6 +979,9 @@ extern "C" {
     // Initialise the checkpoint system for the upcoming speculation window.
     LLAMA_API int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, int mode, int max_tokens);
 
+    // flag the next llama_decode() as a speculative verification batch
+    LLAMA_API void llama_set_spec_verify(struct llama_context * ctx, bool active);
+
     // Save the current recurrent state as a speculative checkpoint.
     LLAMA_API bool llama_spec_ckpt_save(struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id);
 
@@ -1290,6 +1293,14 @@ extern "C" {
             struct llama_context * ctx,
             float * scores, size_t score_count,
             int32_t * ids, size_t id_count);
+
+    // save/load dflash projected cross-KV state to disk
+    LLAMA_API bool llama_dflash_save_kv_state_file(
+            const struct llama_context * ctx,
+            const char * path);
+    LLAMA_API bool llama_dflash_load_kv_state_file(
+            struct llama_context * ctx,
+            const char * path);
 
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,

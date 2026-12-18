@@ -680,11 +680,13 @@ static llama_batch spec_bench_make_batch(
         const llama_tokens & tokens,
         int                  offset,
         int                  n_tokens,
-        int                  n_past) {
+        int                  n_past,
+        bool                 all_logits = true) {
     llama_batch batch = llama_batch_init(n_tokens, 0, 1);
     for (int i = 0; i < n_tokens; ++i) {
         // Keep positions and sequence ids available for MTP/DFlash feature capture.
-        common_batch_add(batch, tokens[offset + i], n_past + i, { 0 }, true);
+        // only MTP warmup needs logits on all prompt tokens; normal/dflash prefill just needs the last one
+        common_batch_add(batch, tokens[offset + i], n_past + i, { 0 }, all_logits || (i == n_tokens - 1));
     }
     return batch;
 }
@@ -747,10 +749,42 @@ static spec_bench_attempt_result spec_bench_run_attempt(
 
     const int64_t t_prompt_start_us = ggml_time_us();
 
+    // optional kv session save/load to disk
+    const char * env_kv_load = std::getenv("JT_KV_LOAD_FILE");
+    const char * env_kv_save = std::getenv("JT_KV_SAVE_FILE");
+    bool loaded_from_session = false;
+    if (env_kv_load && *env_kv_load) {
+        std::vector<llama_token> loaded_tokens((size_t) n_ctx);
+        size_t loaded_count = 0;
+        if (llama_state_load_file(ctx, env_kv_load, loaded_tokens.data(), loaded_tokens.size(), &loaded_count)) {
+            if (loaded_count == prompt_tokens.size() &&
+                    std::equal(prompt_tokens.begin(), prompt_tokens.end(), loaded_tokens.begin())) {
+                loaded_from_session = true;
+                n_past = (int) loaded_count;
+                embd.clear();
+                if (spec != nullptr) {
+                    const std::string df_path = std::string(env_kv_load) + ".dflash";
+                    if (!common_speculative_load_dflash_state(spec, df_path.c_str())) {
+                        LOG_TEE("jt_kv_session: warning: failed to load DFlash sidecar %s\n", df_path.c_str());
+                    }
+                }
+                const double load_s = (ggml_time_us() - t_prompt_start_us) / 1e6;
+                LOG_TEE("jt_kv_session: LOADED %zu tokens from %s in %.3f s\n", loaded_count, env_kv_load, load_s);
+            } else {
+                LOG_TEE("jt_kv_session: token mismatch in %s (loaded=%zu expected=%zu); running cold prefill\n",
+                        env_kv_load, loaded_count, prompt_tokens.size());
+                llama_kv_cache_clear(ctx);
+            }
+        } else {
+            LOG_TEE("jt_kv_session: failed to load %s; running cold prefill\n", env_kv_load);
+        }
+    }
+
+    const bool prompt_all_logits = params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP);
     while (!embd.empty()) {
         for (int i = 0; i < (int) embd.size(); i += params.n_batch) {
             int n_eval = std::min(params.n_batch, (int) embd.size() - i);
-            llama_batch batch = spec_bench_make_batch(embd, i, n_eval, n_past);
+            llama_batch batch = spec_bench_make_batch(embd, i, n_eval, n_past, prompt_all_logits);
             const int decode_result = llama_decode(ctx, batch);
             if (decode_result != 0) {
                 llama_batch_free(batch);
@@ -774,7 +808,7 @@ static spec_bench_attempt_result spec_bench_run_attempt(
         embd.clear();
     }
 
-    if (spec != nullptr) {
+    if (spec != nullptr && !loaded_from_session) {
         static const llama_tokens empty_speculative_prompt;
         const llama_tokens & speculative_prompt =
             params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP) &&
@@ -803,7 +837,19 @@ static spec_bench_attempt_result spec_bench_run_attempt(
     }
 
     const int64_t t_prompt_end_us = ggml_time_us();
-    const int64_t t_decode_start_us = t_prompt_end_us;
+    if (!loaded_from_session && env_kv_save && *env_kv_save) {
+        const int64_t t_save0 = ggml_time_us();
+        const bool ok_main = llama_state_save_file(ctx, env_kv_save, prompt_tokens.data(), prompt_tokens.size());
+        bool ok_df = true;
+        if (ok_main && spec != nullptr) {
+            const std::string df_path = std::string(env_kv_save) + ".dflash";
+            ok_df = common_speculative_save_dflash_state(spec, df_path.c_str());
+        }
+        const double save_s = (ggml_time_us() - t_save0) / 1e6;
+        LOG_TEE("jt_kv_session: SAVED %zu tokens to %s in %.3f s (ok_main=%d ok_dflash=%d)\n",
+                prompt_tokens.size(), env_kv_save, save_s, (int) ok_main, (int) ok_df);
+    }
+    const int64_t t_decode_start_us = ggml_time_us();
 
     while (n_remain > 0) {
         llama_tokens next_embd;
@@ -1340,6 +1386,7 @@ int main(int argc, char ** argv) {
                 *out << (bench_opts.output_details
                     ? spec_bench_attempt_json(params, bench_opts, task, best_result, repeat_index)
                     : spec_bench_compact_attempt_json(task, best_result, repeat_index)).dump() << '\n';
+                out->flush();
             }
         }
     }

@@ -54,6 +54,12 @@ add_library(llama
             llama-build-context.cpp
             llama-moe-cache.h
             llama-moe-cache.cpp
+            llama-nvml-dvfs.h
+            llama-nvml-dvfs.cpp
+            llama-nvme-uring.h
+            llama-nvme-uring.cpp
+            llama-kv-nvme-pager.h
+            llama-kv-nvme-pager.cpp
             llama-model.h
             llama-model.cpp
             llama-reload-info.h
@@ -164,6 +170,7 @@ target_include_directories(llama PRIVATE ../ggml/src)
 target_compile_features   (llama PUBLIC cxx_std_17)
 
 target_link_libraries(llama PUBLIC ggml)
+target_link_libraries(llama PRIVATE ${CMAKE_DL_LIBS})
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

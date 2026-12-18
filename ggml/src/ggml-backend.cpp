@@ -1586,7 +1586,13 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
         // do not overwrite user assignments
         if (*node_backend_id == -1) {
             *node_backend_id = ggml_backend_sched_backend_id_from_cur(sched, node);
-            if (*node_backend_id == -1 && node->op == GGML_OP_MUL_MULTI_ADD && ggml_nrows(node) > 32) {
+            static const bool jt_cpu_mma = []() {
+                const char * v = getenv("JT_CPU_MMA");
+                if (!v || v[0] == '\0') return true;
+                return strcmp(v, "0") != 0 && strcmp(v, "false") != 0 && strcmp(v, "off") != 0;
+            }();
+            if (*node_backend_id == -1 && node->op == GGML_OP_MUL_MULTI_ADD &&
+                    (ggml_nrows(node) > 32 || (jt_cpu_mma && node->src[2] == nullptr))) {
                 const int cpu_id = sched->n_backends - 1;
                 if (tensor_backend_id(node->src[0]) == cpu_id && ggml_backend_supports_op(sched->backends[cpu_id], node)) {
                     *node_backend_id = cpu_id;
@@ -1843,10 +1849,12 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
             if (node->op == GGML_OP_REDUCE) {
                 sched->has_reduce = true;
             }
+            const int32_t split_tag = node->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1];
             if ((node->op == GGML_OP_ADD && node->op_params[0] == 0xff) ||
                  node->op == GGML_OP_REDUCE ||
                  node->op == GGML_OP_FAKE_CPY ||
-                 node->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == 0xff) {
+                 split_tag == 0xff ||
+                 split_tag == 0xfe) {
                 need_new_split = true;
             }
             else if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
@@ -2717,10 +2725,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     size_t moe_next  = 0; // first moe_infos entry with split >= current split
     size_t moe_enq   = 0; // moe_infos entries already enqueued for lookahead
 
-    // MoE overlap: inputs of a CPU split copied ahead, see below. Only triggers on splits the MoE cache
-    // marked for overlap.
+    // MoE overlap: copy CPU split inputs ahead when tagged 0xff (hot gpu experts) or 0xfe (gpu shared-expert split).
     ggml_backend_event_t ovl_event = nullptr;
     int ovl_precopied = -1;
+    int ovl_fired_count = 0;
 
     for (int i = 0; i < sched->n_splits; i++) {
 #if IK_PRINT_TIMING
@@ -2796,31 +2804,54 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             };
             auto hot_opens_experts = [&]() {
                 if (hot->graph.n_nodes <= 0) return false;
-                const ggml_tensor * first = hot->graph.nodes[0];
-                if (first->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] != 0xff) return false;
-                if (is_expert_op(first)) return true;
-                if (first->op != GGML_OP_GET_ROWS) return false;
-                for (int n = 1; n < hot->graph.n_nodes; ++n) {
-                    const ggml_tensor * node = hot->graph.nodes[n];
-                    if (ggml_is_view_op(node->op)) continue;
-                    return is_expert_op(node);
+                for (int n = 0; n < hot->graph.n_nodes; ++n) {
+                    const ggml_tensor * first = hot->graph.nodes[n];
+                    if (ggml_is_view_op(first->op)) continue;
+                    const int32_t tag = first->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1];
+                    if (tag == 0xfe) return true; // overlapped gpu shared-expert split
+                    if (tag != 0xff) return false;
+                    if (is_expert_op(first)) return true;
+                    if (first->op != GGML_OP_GET_ROWS) return false;
+                    for (int m = n + 1; m < hot->graph.n_nodes; ++m) {
+                        const ggml_tensor * node = hot->graph.nodes[m];
+                        if (ggml_is_view_op(node->op)) continue;
+                        return is_expert_op(node);
+                    }
+                    return false;
                 }
                 return false;
             };
+            bool is_shexp_ovl = false;
+            for (int n = 0; n < hot->graph.n_nodes; ++n) {
+                if (!ggml_is_view_op(hot->graph.nodes[n]->op)) {
+                    is_shexp_ovl = hot->graph.nodes[n]->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == 0xfe;
+                    break;
+                }
+            }
             bool ok = hot->backend_id == split_backend_id && hot_opens_experts() &&
                     ggml_backend_is_cpu(cpu_backend) && cpu->n_inputs > 0 && split_backend->iface.get_tensor_async;
+            int reject_reason = ok ? 0 : 1;
             for (int j = 0; ok && j < cpu->n_inputs; ++j) {
                 ggml_tensor * in = cpu->inputs[j];
-                if ((in->flags & GGML_TENSOR_FLAG_INPUT) || !in->buffer || ggml_backend_buffer_is_host(in->buffer) ||
-                        ggml_backend_sched_get_tensor_backend(sched, in) != split_backend) { ok = false; break; }
+                ggml_tensor * root = in->view_src ? in->view_src : in;
+                ggml_backend_buffer_t in_buf = in->buffer ? in->buffer : root->buffer;
+                if ((in->flags & GGML_TENSOR_FLAG_INPUT) || !in_buf || ggml_backend_buffer_is_host(in_buf) ||
+                        ggml_backend_sched_get_tensor_backend(sched, root) != split_backend) { ok = false; reject_reason = 2; break; }
                 // inputs the copy callback handles itself (MoE cache) keep the regular path
                 if (sched->callback_copy && sched->callback_copy(cpu_backend, in, tensor_copy(in, cpu->backend_id, sched->cur_copy),
-                        &cpu->graph, GGML_BACKEND_SCHED_COPY_PHASE_QUERY, sched->callback_copy_user_data)) { ok = false; break; }
-                // must not be produced by the GPU expert split
-                const ggml_tensor * root = in->view_src ? in->view_src : in;
+                        &cpu->graph, GGML_BACKEND_SCHED_COPY_PHASE_QUERY, sched->callback_copy_user_data)) { ok = false; reject_reason = 3; break; }
+                // views don't write, real ops in the overlapped gpu split can't clobber this
                 for (int n = 0; n < hot->graph.n_nodes; ++n) {
                     const ggml_tensor * node = hot->graph.nodes[n];
-                    if (node == in || node == root || (node->view_src && node->view_src == root)) { ok = false; break; }
+                    if (ggml_is_view_op(node->op)) continue;
+                    if (node == in || node == root || (node->view_src && node->view_src == root)) { ok = false; reject_reason = 4; break; }
+                }
+            }
+            if (!ok && is_shexp_ovl && getenv("JT_OVERLAP_DEBUG") != NULL) {
+                static int rej_prints = 0;
+                if (rej_prints < 8) {
+                    fprintf(stderr, "[jt_overlap] rejected split i=%d hot=%d cpu=%d reason=%d\n", i, i+1, i+2, reject_reason);
+                    ++rej_prints;
                 }
             }
             if (ok) {
@@ -2837,6 +2868,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
                 ggml_backend_event_record(ovl_event);
                 ovl_precopied = i + 2;
+                ++ovl_fired_count;
             }
         }
 
@@ -2854,6 +2886,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
             }
+        }
+    }
+
+    static const bool jt_ovl_debug = getenv("JT_OVERLAP_DEBUG") != NULL;
+    if (jt_ovl_debug) {
+        static int jt_ovl_prints = 0;
+        if (jt_ovl_prints < 8) {
+            fprintf(stderr, "[jt_overlap] n_splits=%d ovl_fired=%d\n", sched->n_splits, ovl_fired_count);
+            ++jt_ovl_prints;
         }
     }
 

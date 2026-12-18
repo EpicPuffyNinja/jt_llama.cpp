@@ -82,8 +82,22 @@ public:
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
     cpu_share_maps get_cpu_share_maps(int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
     void begin_compute(bool track_single_token_decode);
+    void set_spec_verify(bool active);
+    bool lookahead_enabled() const;
+    bool lookahead_graph_active() const;
+    bool can_lookahead(int32_t il, int32_t next_il) const;
+    int32_t lookahead_topk(int32_t n_expert_used) const;
+    void set_lookahead(int32_t il, ggml_tensor * la_scores, int32_t n_expert_la);
+    void clear_lookahead();
     void periodic_tg_token_complete();
     ggml_tensor * get_experts(const ggml_tensor * tensor) const;
+    // streaming prefill hooks
+    bool prefill_stream_eligible(int32_t il, int64_t n_tokens) const;
+    ggml_tensor * get_stream_experts(int32_t il, const ggml_tensor * tensor, int64_t n_tokens) const;
+    void mark_layer_stream_mode(int32_t il, bool streaming);
+    int32_t prefill_chunk_size() const;
+    // optional cache-biased router nudge (default off)
+    ggml_tensor * get_router_bias(int32_t il, int64_t n_tokens) const;
     bool copy(ggml_backend * backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph,
             ggml_backend_sched_copy_phase phase);
     size_t copy_expert_range(ggml_backend * backend, const ggml_tensor * src, ggml_tensor * dst,

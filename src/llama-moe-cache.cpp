@@ -9,17 +9,24 @@
 #include "llama-context.h"
 #include "llama-moe-cache-share.h"
 #include "llama-moe-cache-policy.h"
+#include "llama-nvme-uring.h"
 
 #include "ggml-cpp.h"
 #ifdef GGML_USE_CUDA
 #include "ggml-cuda.h"
+#include "ggml-cuda-copy-stream.h"
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 
@@ -69,6 +76,41 @@ static const ggml_tensor * weight_of(const ggml_tensor * t) {
     return t;
 }
 
+// fast CPU top-K over contiguous F32 router scores; skips GPU argsort and gives us boundary margins for prefetch gating
+struct la_score_entry {
+    int32_t id;
+    float   score;
+};
+
+static int32_t extract_topk_scores(const float * scores, int32_t n_expert, int32_t k_want,
+        la_score_entry * out) {
+    const int32_t k = std::min(n_expert, k_want);
+    if (k <= 0) return 0;
+    int32_t count = 0;
+    float min_v = -1e30f;
+    for (int32_t e = 0; e < n_expert; ++e) {
+        const float v = scores[e];
+        if (count < k) {
+            int32_t pos = count++;
+            while (pos > 0 && out[pos - 1].score < v) {
+                out[pos] = out[pos - 1];
+                --pos;
+            }
+            out[pos] = { e, v };
+            min_v = out[count - 1].score;
+        } else if (v > min_v) {
+            int32_t pos = k - 1;
+            while (pos > 0 && out[pos - 1].score < v) {
+                out[pos] = out[pos - 1];
+                --pos;
+            }
+            out[pos] = { e, v };
+            min_v = out[k - 1].score;
+        }
+    }
+    return count;
+}
+
 } // namespace
 
 namespace llama_moe_cache_graph_detail {
@@ -84,10 +126,19 @@ lookup_result lookup(
         return result;
     }
 
-    result.cached_up_gate = lctx.moe_cache->get_experts(up_gate_exps);
-    result.cached_up = lctx.moe_cache->get_experts(up_exps);
-    result.cached_gate = lctx.moe_cache->get_experts(gate_exps);
-    result.cached_down = lctx.moe_cache->get_experts(down_exps);
+    const bool use_prefill_stream = lctx.moe_cache->prefill_stream_eligible(il, n_tokens);
+    lctx.moe_cache->mark_layer_stream_mode(il, use_prefill_stream);
+    if (use_prefill_stream) {
+        result.cached_up_gate = lctx.moe_cache->get_stream_experts(il, up_gate_exps, n_tokens);
+        result.cached_up = lctx.moe_cache->get_stream_experts(il, up_exps, n_tokens);
+        result.cached_gate = lctx.moe_cache->get_stream_experts(il, gate_exps, n_tokens);
+        result.cached_down = lctx.moe_cache->get_stream_experts(il, down_exps, n_tokens);
+    } else {
+        result.cached_up_gate = lctx.moe_cache->get_experts(up_gate_exps);
+        result.cached_up = lctx.moe_cache->get_experts(up_exps);
+        result.cached_gate = lctx.moe_cache->get_experts(gate_exps);
+        result.cached_down = lctx.moe_cache->get_experts(down_exps);
+    }
     const bool complete = (up_gate_exps ? result.cached_up_gate != nullptr :
             (up_exps ? result.cached_up != nullptr : true) && (gate_exps ? result.cached_gate != nullptr : true)) &&
             (down_exps ? result.cached_down != nullptr : true);
@@ -204,6 +255,7 @@ struct llama_moe_cache::impl {
         size_t host_bytes = 0; // distinct host expert bytes
         bool shared = false;   // some layer shares another layer's experts
         size_t buffer_size = 0;
+        bool copy_stream_pending = false;
         ggml_context_ptr ctx;
         ggml_backend_buffer_ptr buffer;
     };
@@ -213,15 +265,59 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> layers;
         std::vector<ggml_tensor *> banks;
         size_t host_bytes = 0;
+        size_t expert_bytes = 0;
+        double coverage = 0.0;
+        double pcie_gbps = 25.0;
+        double expert_dma_us = 100.0;
         int32_t n_owners = 0; // distinct expert sets in the group
         int32_t n_slots = 0;
         int32_t zero_slots = 0;
         bool cpu_share_enabled = false;
         llama_moe_cache_policy_detail::state cache;
+        // Tier-2 pinned RAM ClassLRU backing VRAM
+        bool nvme_backed = false;
+        int32_t n_ram_slots = 0;
+        llama_moe_cache_policy_detail::state ram_cache;
+        std::vector<int32_t> ram_slot_map_storage;
+        ggml_backend_buffer_ptr ram_buffer;
+        uint8_t * ram_base_aligned = nullptr;
+        std::vector<size_t> ram_part_offset;
+        std::vector<size_t> ram_part_stride;
+        std::vector<uint16_t> ram_head_pad;
+        std::vector<uint8_t>  ram_slot_inflight;
+        std::vector<int32_t>  ram_slot_pending_vram;
+        std::vector<uint64_t> ram_slot_h2d_gen;
+        std::vector<uint8_t>  ram_slot_is_pf;
+        // contiguous 1-SQE .epack sidecar (lossless)
+        bool     epack_enabled = false;
+        uint16_t epack_file_idx = 0;
+        uint64_t epack_data_offset = 0;
+        uint64_t epack_record_stride = 0;
+        uint32_t epack_read_len = 0;
+        size_t   epack_slot_stride = 0;
+        std::vector<size_t> epack_part_offs;
+        // static pinned RAM partition for critical layers (JT_NVME_PIN_LAYERS)
+        int32_t  n_ram_pin_slots = 0;
+        std::vector<int32_t> ram_pin_base; // [layer_owner] -> fixed slot base >= n_ram_slots, or -1 if unpinned
+        // streaming prefill state (double-buffered VRAM views + bounce ring)
+        bool     stream_eligible = false;
+        bool     stream_double_buf = false;
+        int32_t  stream_reserved_slots = 0; // n_expert (single) or 2*n_expert (double)
+        int32_t  stream_warm_slots = 0;     // n_slots - stream_reserved_slots
+        int32_t  n_unpinned_owners = 0;
+        std::vector<ggml_tensor *> stream_views[2];
+        ggml_backend_buffer_ptr bounce_buffer;
+        uint8_t * bounce_base_aligned = nullptr;
+        size_t   bounce_slot_stride = 0;
+        std::vector<size_t> bounce_part_offs;
+        std::vector<uint16_t> bounce_head_pad;
     };
     struct layer {
         int32_t group = -1;
         int32_t owner = -1; // layer whose cache entries this visit uses
+        int32_t stream_idx = -1;
+        int32_t next_stream_il = -1;
+        bool    in_stream_graph = false;
         ggml_tensor * slot_map = nullptr;
         ggml_tensor * gpu_map = nullptr;
         ggml_tensor * cpu_map = nullptr;
@@ -230,6 +326,11 @@ struct llama_moe_cache::impl {
         llama_moe_cache_policy_detail::state::cpu_share_plan share_plan;
         bool share_planned = false;
         std::vector<ggml_tensor *> experts;
+        std::vector<llama_model::nvme_expert_loc> nvme_locs;
+        ggml_tensor * la_scores = nullptr;
+        int32_t la_n_expert = 0;
+        ggml_tensor * router_bias = nullptr; // optional [n_expert] f32 gpu bias
+        bool zero_skip_safe = false;
         uint64_t periodic_generation = 0;
         std::vector<int32_t> periodic_selected;
     };
@@ -258,6 +359,512 @@ struct llama_moe_cache::impl {
 
     int32_t n_expert_used;
     int32_t n_expert;
+    // cache admission / spec gating knobs:
+    //   spec_cache_max_misses    : max cold PCIe fills/layer on draft tokens (-1=off)
+    //   spec_admit_max_rank      : only admit draft cold misses with best rank < this (-1=any)
+    //   spec_rank_priority       : sort draft misses by (best_rank asc, freq desc)
+    //   cache_admit_max_rank     : keep all VRAM hits, only fill cold misses with rank < this (-1=off)
+    //   cache_protect_edge_layers: keep first/last N cached layers untouched by rank gating
+    int32_t spec_cache_max_misses = -1;
+    int32_t spec_admit_max_rank = -1;
+    bool    spec_rank_priority = false;
+    int32_t cache_admit_max_rank = -1;
+    int32_t cache_protect_edge_layers = 0;
+    int32_t first_cached_layer = -1;
+    int32_t last_cached_layer  = -1;
+    bool    spec_verify_active = false;
+    size_t  spec_gated_misses = 0;
+    size_t  spec_kept_misses  = 0;
+    size_t  spec_verify_calls = 0;
+    size_t  rd_tail_gated_misses = 0;
+    size_t  rd_tail_hits_preserved = 0;
+    size_t  zero_skip_assigned = 0;
+    bool    zero_skip_enabled = true;
+    bool    xray_enabled = false;
+    // async lookahead prefetch + auto controller
+    bool    jt_auto = false;
+    bool    auto_debug = false;
+    bool    spec_manual_override = false;
+    bool    la_manual_prefetch = false;
+    int32_t la_prefetch_max = 0;          // 0=off, >0=manual cap
+    int32_t la_topk_override = 0;         // 0=auto
+    float   la_margin_tau = -1.0f;        // <0=fixed top-k, >=0=norm margin
+    bool    la_debug = false;
+    bool    la_graph_active = false;      // mixed into model_state_hash so graph rebuilds cleanly
+    int32_t total_cached_layers = 0;
+    double  primary_expert_dma_us = 100.0;
+    double  primary_pcie_gbps = 25.0;
+    double  ewma_t_compute_us[17] = { 0 };
+    size_t  ewma_t_compute_samples[17] = { 0 };
+    double  ewma_m_layer = 2.0;
+    double  ewma_m_gate = 2.0;
+    double  ewma_hr = 0.5;
+    double  ewma_hr_prior = 0.5;
+    double  ewma_la_prec = 0.85;
+    size_t  auto_decode_layers = 0;
+    size_t  auto_last_toggle_layer = 0;
+    size_t  auto_la_toggles = 0;
+    size_t  auto_la_active_layers = 0;
+    size_t  auto_la_skipped_layers = 0;
+    int32_t auto_on_streak = 0;
+    bool    auto_spec_cm0 = false;        // hysteresis: cm=0 at >=88% hr, sar=1 below 85%
+    size_t  auto_spec_cm0_calls = 0;
+    size_t  auto_spec_sar1_calls = 0;
+    size_t  la_margin_skipped = 0;
+    int64_t prev_copy_exit_us = 0;
+    int32_t prev_copy_il = -1;
+    int64_t prev_copy_T = 0;
+    size_t  prev_copy_ondemand = 0;
+    size_t  prev_copy_prefetched = 0;
+    double  prev_copy_expert_dma_us = 0.0;
+    size_t  prev_prev_prefetched = 0;
+    double  prev_prev_expert_dma_us = 0.0;
+    int32_t la_pending_layer = -1;
+    std::vector<int32_t> la_pending_experts;
+    std::vector<float>   la_scores_buf;
+    std::vector<int32_t> la_cand;
+    std::vector<llama_moe_cache_policy_detail::state::fill> la_fills;
+    size_t  la_prefetched = 0;
+    size_t  la_prefetch_hits = 0;
+    size_t  la_prefetch_wasted = 0;
+    size_t  la_prefetch_bytes = 0;
+    size_t  la_ondemand_bytes = 0;
+    std::vector<size_t> xray_rank_hits;
+    std::vector<size_t> xray_rank_misses;
+    std::vector<size_t> xray_layer_hits;
+    std::vector<size_t> xray_layer_misses;
+    std::vector<int32_t> spec_upload_map;
+    std::vector<int32_t> spec_filtered_ids;
+    // 3-tier VRAM <-> pinned RAM <-> NVMe io_uring state
+    bool    nvme_enabled = false;
+    bool    nvme_was_uring = false;
+    bool    nvme_was_direct = false;
+    bool    nvme_was_epack = false;
+    bool    nvme_debug = false;
+    size_t  nvme_ram_budget_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+    int32_t nvme_prefetch_max = -1;
+    float   nvme_pf_margin_tau = 0.30f;   // stricter margin threshold for ssd prefetches
+    int32_t nvme_rd_admit_max_rank = -1;
+    llama_nvme_uring nvme_ring;
+    struct nvme_req_meta {
+        bool     active     = false;
+        int32_t  group_idx  = -1;
+        int32_t  ram_slot   = -1;
+        uint16_t part_idx   = 0;
+        uint16_t file_idx   = 0;
+        uint16_t head_pad   = 0;
+        uint64_t align_offs = 0;
+        uint32_t align_len  = 0;
+        uint32_t valid_len  = 0;
+    };
+    std::vector<nvme_req_meta> nvme_meta_pool;
+    std::vector<uint16_t>      nvme_meta_free;
+    std::vector<llama_nvme_uring::completion> nvme_cqe_buf;
+    std::vector<int32_t>       la_cand_ram;
+    std::vector<int32_t>       la_cand_ssd;
+    std::vector<int32_t>       la_cand_rank;
+    std::vector<float>         la_cand_margin;
+    uint64_t nvme_layer_gen = 1;
+    double   nvme_expert_read_us = 650.0;
+    size_t   nvme_t2_ram_hits = 0;
+    size_t   nvme_t3_ssd_fills = 0;
+    size_t   nvme_t3_ssd_bytes = 0;
+    size_t   nvme_pf_launched = 0;
+    size_t   nvme_pf_hits = 0;
+    size_t   nvme_pf_wasted = 0;
+    size_t   nvme_rd_ram_hits_preserved = 0;
+    size_t   nvme_rd_ssd_misses_gated = 0;
+    uint64_t nvme_wait_us_total = 0;
+    size_t   nvme_ram_total_bytes = 0;
+    size_t   nvme_pin_layers_count = 0;
+    size_t   nvme_pin_bytes = 0;
+    size_t   nvme_t2_pin_hits = 0;
+    uint64_t nvme_preload_us = 0;
+    uint64_t prof_dec_calls = 0;
+    uint64_t prof_dec_sync_us = 0;
+    uint64_t prof_dec_nvme_wait_us = 0;
+    uint64_t prof_dec_nvme_wait_late_us = 0;
+    uint64_t prof_dec_cb_body_us = 0;
+    uint64_t prof_dec_inter_layer_us = 0;
+    uint64_t prof_dec_t2_hits = 0;
+    uint64_t prof_dec_t3_fills = 0;
+    uint64_t prof_dec_tk_total = 0;
+    uint64_t prof_dec_tk_zero = 0;
+    uint64_t prof_dec_unique_active = 0;
+    uint64_t prof_dec_rounds = 0;
+    int64_t  prof_prev_exit_us = 0;
+    int32_t  prof_prev_il = -1;
+    static constexpr int32_t STREAM_BOUNCE_SLOTS = 64;
+    static constexpr uint64_t STREAM_UD_TAG = UINT64_C(1) << 63;
+    static constexpr uint64_t STREAM_SLAB_TAG = UINT64_C(1) << 62;
+    static constexpr uint64_t STREAM_DRIVE1_TAG = UINT64_C(1) << 61;
+    struct stream_slab_job {
+        uint16_t file_idx    = 0;
+        uint16_t part_idx    = 0;
+        uint8_t  drive       = 0;
+        uint64_t align_offs  = 0;
+        uint64_t stripe_offs = 0;
+        uint32_t read_len    = 0;
+        uint32_t min_valid   = 0;
+        uint32_t buf_off     = 0;
+        size_t   dst_off     = 0;
+        uint32_t copy_len    = 0;
+        int32_t  e_first     = 0;
+        int32_t  e_last      = 0;
+    };
+    struct stripe_file_header {
+        char     magic[8];       // "JTSTRP01"
+        uint32_t version;        // 1
+        uint32_t n_layers;
+        uint32_t n_parts;
+        uint32_t slab_mib;
+        uint32_t n_entries;
+        uint32_t reserved;
+        uint64_t data_offset;
+    };
+    struct stripe_entry {
+        uint32_t layer_id;
+        uint32_t part_idx;
+        uint64_t src_align_offs;
+        uint32_t src_file_idx;
+        uint32_t read_len;
+        uint64_t dst_offs;
+    };
+    bool     stripe_enabled       = false;
+    bool     stripe_was_fixed_fd  = false;
+    bool     stripe_was_fixed_buf = false;
+    float    stripe_ratio         = 0.0f;
+    int32_t  stripe_qd            = 8;
+    llama_nvme_uring stripe_ring;
+    std::vector<llama_nvme_uring::completion> stripe_cqe_buf;
+    std::vector<std::vector<stripe_entry>>    stripe_layer_entries;
+    std::vector<size_t> pref_slabs_d0;
+    std::vector<size_t> pref_slabs_d1;
+    size_t   pref_next_d0         = 0;
+    size_t   pref_next_d1         = 0;
+    uint64_t pp_ssd_bytes_d0      = 0;
+    uint64_t pp_ssd_bytes_d1      = 0;
+    uint64_t pp_d0_slabs          = 0;
+    uint64_t pp_d1_slabs          = 0;
+    bool     prefill_stream_enabled = true;
+    int32_t  prefill_chunk = 256;
+    int32_t  prefill_seed_vram_cfg = 16;
+    int32_t  prefill_seed_ram_cfg = 24;
+    bool     prefill_stream_debug = false;
+    // fixed uring bufs/fds + GGUF slab prefill + optional router bias
+    bool     nvme_uring_fixed = false;
+    bool     nvme_was_fixed_fd = false;
+    bool     nvme_was_fixed_buf = false;
+    bool     prefill_gguf_slab_enabled = false;
+    int32_t  prefill_slab_mib = 1;
+    int32_t  prefill_slab_min_t = 1024;
+    int32_t  prefill_qd = 32;
+    float    cache_router_bias = 0.0f;
+    float    cache_router_ram_bias = 0.0f;
+    bool     cache_router_bias_enabled = false;
+    std::vector<uint8_t> cache_router_layer_mask;
+    std::vector<float>   router_bias_tmp;
+    bool     pref_use_slab = false;
+    std::vector<stream_slab_job> pref_slabs;
+    size_t   pref_next_slab = 0;
+    size_t   pref_slabs_done = 0;
+    uint64_t pp_slab_layers = 0;
+    bool     stream_pass_active = false;
+    int32_t  stream_active_group = -1;
+    int32_t  pref_il = -1;
+    int32_t  pref_bank = 0;
+    bool     pref_bank_writable = false;
+    bool     pref_active_known = false;
+    int32_t  pref_next_e = 0;
+    std::vector<uint8_t> pref_loaded;
+    std::vector<uint8_t> pref_active_mask;
+    std::vector<int32_t> stream_identity_map;
+    int32_t  stream_last_il[2] = { -1, -1 };
+    std::vector<uint8_t> stream_last_active[2];
+    // bounce slot states: 0=FREE, 1=IO_INFLIGHT, 2=STAGED_WAIT_BANK, 3=H2D_UNRECORDED, 4=H2D_WAIT_EVENT
+    uint8_t  bounce_state[STREAM_BOUNCE_SLOTS] = { 0 };
+    uint8_t  bounce_io_rem[STREAM_BOUNCE_SLOTS] = { 0 };
+    int32_t  bounce_layer[STREAM_BOUNCE_SLOTS] = { 0 };
+    int32_t  bounce_expert[STREAM_BOUNCE_SLOTS] = { 0 };
+    int32_t  bounce_slab_idx[STREAM_BOUNCE_SLOTS] = { 0 };
+    int32_t  bounce_ev_slot[STREAM_BOUNCE_SLOTS] = { 0 };
+    uint64_t bounce_ev_gen[STREAM_BOUNCE_SLOTS] = { 0 };
+    uint64_t bounce_align_offs[STREAM_BOUNCE_SLOTS][4] = {};
+    uint32_t bounce_align_len[STREAM_BOUNCE_SLOTS][4] = {};
+    uint32_t bounce_min_valid[STREAM_BOUNCE_SLOTS][4] = {};
+    uint16_t bounce_file_idx[STREAM_BOUNCE_SLOTS][4] = {};
+    bool     ring_ev_pending[8] = { false };
+    uint64_t ring_ev_gen[8] = { 0 };
+    int32_t  next_ring_ev = 0;
+    uint64_t ring_gen_counter = 1;
+    int32_t  unrecorded_h2d_count = 0;
+    size_t   bounce_io_inflight_total = 0;
+    uint64_t pp_calls = 0;
+    uint64_t pp_tokens = 0;
+    uint64_t pp_ssd_bytes = 0;
+    uint64_t pp_h2d_bytes = 0;
+    uint64_t pp_d2h_ram_bytes = 0;
+    uint64_t pp_active_exps = 0;
+    uint64_t pp_total_exps = 0;
+    uint64_t pp_overlap_us = 0;
+    uint64_t pp_finish_io_us = 0;
+    uint64_t pp_pinned_h2d_us = 0;
+    uint64_t pp_cb_us = 0;
+    uint64_t pp_seed_vram_cnt = 0;
+    uint64_t pp_seed_ram_cnt = 0;
+    // single worker thread for prefill io_uring + copy-stream overlap (idle on decode)
+    std::thread             bg_stream_thread;
+    std::mutex              bg_mtx;
+    std::condition_variable bg_cv;
+    std::condition_variable bg_done_cv;
+    bool                    bg_stop = false;
+    bool                    bg_job_active = false;
+    bool                    bg_job_done = false;
+    std::atomic<bool>       bg_active_ready { false };
+    std::atomic<bool>       bg_cancel { false };
+    ggml_backend          * bg_backend = nullptr;
+    group                 * bg_group = nullptr;
+    std::vector<uint8_t>    bg_active_mask_buf;
+    int64_t                 bg_job_start_us = 0;
+
+    uint8_t * nvme_ram_slot_ptr(const group & g, int32_t rs, size_t ip) const {
+        if (g.epack_enabled) {
+            return g.ram_base_aligned + (size_t) rs * g.epack_slot_stride + g.epack_part_offs[ip];
+        }
+        return g.ram_base_aligned + g.ram_part_offset[ip] + (size_t) rs * g.ram_part_stride[ip];
+    }
+
+    const uint8_t * nvme_ram_expert_ptr(const group & g, int32_t rs, size_t ip) const {
+        if (g.epack_enabled) {
+            return nvme_ram_slot_ptr(g, rs, ip);
+        }
+        const size_t n_parts = g.banks.size();
+        return nvme_ram_slot_ptr(g, rs, ip) + g.ram_head_pad[(size_t) rs * n_parts + ip];
+    }
+
+    bool nvme_enqueue_expert(int32_t ig, group & g, const layer & l, int32_t e, int32_t rs, bool is_pf) {
+        const size_t n_parts = l.nvme_locs.size();
+        if (n_parts == 0 || rs < 0 || rs >= g.n_ram_slots) return false;
+        if (g.epack_enabled) {
+            g.ram_slot_inflight[(size_t) rs] = 1;
+            g.ram_slot_is_pf[(size_t) rs] = is_pf ? 1 : 0;
+            const uint64_t align_offs = g.epack_data_offset +
+                    ((uint64_t) l.owner * (uint64_t) g.cache.n_expert + (uint64_t) e) * g.epack_record_stride;
+            uint8_t * dst = g.ram_base_aligned + (size_t) rs * g.epack_slot_stride;
+            if (nvme_meta_free.empty()) {
+                const size_t old_n = nvme_meta_pool.size();
+                const size_t new_n = old_n == 0 ? 512 : old_n * 2;
+                nvme_meta_pool.resize(new_n);
+                for (size_t k = new_n; k > old_n; --k) nvme_meta_free.push_back((uint16_t) (k - 1));
+            }
+            const uint16_t mid = nvme_meta_free.back();
+            nvme_meta_free.pop_back();
+            nvme_req_meta & m = nvme_meta_pool[mid];
+            m.active     = true;
+            m.group_idx  = ig;
+            m.ram_slot   = rs;
+            m.part_idx   = 0;
+            m.file_idx   = g.epack_file_idx;
+            m.head_pad   = 0;
+            m.align_offs = align_offs;
+            m.align_len  = g.epack_read_len;
+            m.valid_len  = g.epack_read_len;
+            if (!nvme_ring.enqueue_read(g.epack_file_idx, align_offs, dst, g.epack_read_len, (uint64_t) mid)) {
+                m.active = false;
+                nvme_meta_free.push_back(mid);
+                GGML_ABORT("jt_nvme: epack io_uring enqueue_read failed L%d E%d", l.owner, e);
+            }
+            nvme_t3_ssd_bytes += g.epack_read_len;
+            return true;
+        }
+        g.ram_slot_inflight[(size_t) rs] = (uint8_t) n_parts;
+        g.ram_slot_is_pf[(size_t) rs] = is_pf ? 1 : 0;
+        for (size_t ip = 0; ip < n_parts; ++ip) {
+            const auto & loc = l.nvme_locs[ip];
+            const uint64_t raw_offs = (uint64_t) loc.file_offs + (uint64_t) e * (uint64_t) loc.stride;
+            const uint64_t align_offs = raw_offs & ~uint64_t(4095);
+            const uint16_t head_pad = (uint16_t) (raw_offs - align_offs);
+            const uint32_t valid_len = (uint32_t) loc.stride;
+            const uint32_t align_len = (uint32_t) (((size_t) head_pad + (size_t) valid_len + 4095u) & ~size_t(4095));
+            g.ram_head_pad[(size_t) rs * n_parts + ip] = head_pad;
+            uint8_t * dst = nvme_ram_slot_ptr(g, rs, ip);
+
+            if (nvme_meta_free.empty()) {
+                const size_t old_n = nvme_meta_pool.size();
+                const size_t new_n = old_n == 0 ? 512 : old_n * 2;
+                nvme_meta_pool.resize(new_n);
+                for (size_t k = new_n; k > old_n; --k) {
+                    nvme_meta_free.push_back((uint16_t) (k - 1));
+                }
+            }
+            const uint16_t mid = nvme_meta_free.back();
+            nvme_meta_free.pop_back();
+            nvme_req_meta & m = nvme_meta_pool[mid];
+            m.active     = true;
+            m.group_idx  = ig;
+            m.ram_slot   = rs;
+            m.part_idx   = (uint16_t) ip;
+            m.file_idx   = loc.file_idx;
+            m.head_pad   = head_pad;
+            m.align_offs = align_offs;
+            m.align_len  = align_len;
+            m.valid_len  = valid_len;
+
+            if (!nvme_ring.enqueue_read(loc.file_idx, align_offs, dst, align_len, (uint64_t) mid)) {
+                m.active = false;
+                nvme_meta_free.push_back(mid);
+                GGML_ABORT("jt_nvme: io_uring enqueue_read failed for layer %d expert %d part %zu", l.owner, e, ip);
+            }
+            nvme_t3_ssd_bytes += align_len;
+        }
+        return true;
+    }
+
+    size_t nvme_reap_completions(bool wait_one, ggml_backend * backend, bool use_copy_stream,
+            int32_t active_ig, size_t & out_uploaded_experts, size_t & out_uploaded_bytes) {
+        nvme_cqe_buf.clear();
+        const size_t n = nvme_ring.reap(nvme_cqe_buf, wait_one);
+        for (size_t i = 0; i < n; ++i) {
+            const auto & cqe = nvme_cqe_buf[i];
+            const uint16_t mid = (uint16_t) cqe.user_data;
+            GGML_ASSERT(mid < nvme_meta_pool.size() && nvme_meta_pool[mid].active);
+            nvme_req_meta m = nvme_meta_pool[mid];
+            nvme_meta_pool[mid].active = false;
+            nvme_meta_free.push_back(mid);
+
+            group & mg = groups[(size_t) m.group_idx];
+            if (cqe.res < (int32_t) ((size_t) m.head_pad + (size_t) m.valid_len)) {
+                uint8_t * dst = mg.epack_enabled
+                        ? (mg.ram_base_aligned + (size_t) m.ram_slot * mg.epack_slot_stride)
+                        : nvme_ram_slot_ptr(mg, m.ram_slot, m.part_idx);
+                if (!nvme_ring.pread_exact(m.file_idx, m.align_offs, dst, m.align_len,
+                        (size_t) m.head_pad + (size_t) m.valid_len)) {
+                    GGML_ABORT("jt_nvme: read failure (cqe=%d) at file=%u offs=%llu len=%u",
+                            cqe.res, (unsigned) m.file_idx, (unsigned long long) m.align_offs, m.align_len);
+                }
+            }
+            GGML_ASSERT(mg.ram_slot_inflight[(size_t) m.ram_slot] > 0);
+            --mg.ram_slot_inflight[(size_t) m.ram_slot];
+            if (mg.ram_slot_inflight[(size_t) m.ram_slot] == 0 &&
+                    m.group_idx == active_ig &&
+                    mg.ram_slot_pending_vram[(size_t) m.ram_slot] >= 0 &&
+                    backend != nullptr) {
+                const int32_t vs = mg.ram_slot_pending_vram[(size_t) m.ram_slot];
+                mg.ram_slot_pending_vram[(size_t) m.ram_slot] = -1;
+                mg.ram_slot_h2d_gen[(size_t) m.ram_slot] = nvme_layer_gen;
+                for (size_t ip = 0; ip < mg.banks.size(); ++ip) {
+                    ggml_tensor * bank = mg.banks[ip];
+                    const size_t expert_size = bank->nb[2];
+                    const uint8_t * src_ptr = nvme_ram_expert_ptr(mg, m.ram_slot, ip);
+#ifdef GGML_USE_CUDA
+                    if (use_copy_stream) {
+                        ggml_backend_cuda_set_tensor_async_copy(backend, bank, src_ptr,
+                                (size_t) vs * expert_size, expert_size);
+                    } else
+#endif
+                    {
+                        ggml_backend_tensor_set_async(backend, bank, src_ptr,
+                                (size_t) vs * expert_size, expert_size);
+                    }
+                    out_uploaded_bytes += expert_size;
+                }
+                ++out_uploaded_experts;
+            }
+        }
+        return n;
+    }
+
+    // sequential O_DIRECT preload for statically pinned RAM layers at startup
+    void nvme_preload_pinned_layers(group & g) {
+        if (g.n_ram_pin_slots <= 0) return;
+        const int32_t ne_g = (int32_t) g.ref[0]->ne[2];
+        const size_t n_parts = g.banks.size();
+        const int64_t t0 = ggml_time_us();
+
+        struct preload_op {
+            uint16_t file_idx;
+            uint64_t align_offs;
+            uint8_t * dst;
+            uint32_t align_len;
+            uint32_t min_valid;
+        };
+        std::vector<preload_op> ops;
+        ops.reserve((size_t) g.n_ram_pin_slots * (g.epack_enabled ? 1u : n_parts));
+
+        for (int32_t il : g.layers) {
+            const layer & l = layers[(size_t) il];
+            if (l.owner != il) continue;
+            const int32_t pin_base = g.ram_pin_base[(size_t) il];
+            if (pin_base < 0) continue;
+            if (g.epack_enabled) {
+                for (int32_t e = 0; e < ne_g; ++e) {
+                    const int32_t rs = pin_base + e;
+                    const uint64_t align_offs = g.epack_data_offset +
+                            ((uint64_t) il * (uint64_t) ne_g + (uint64_t) e) * g.epack_record_stride;
+                    uint8_t * dst = g.ram_base_aligned + (size_t) rs * g.epack_slot_stride;
+                    ops.push_back({ g.epack_file_idx, align_offs, dst, g.epack_read_len, g.epack_read_len });
+                }
+            } else {
+                for (size_t ip = 0; ip < l.nvme_locs.size(); ++ip) {
+                    const auto & loc = l.nvme_locs[ip];
+                    for (int32_t e = 0; e < ne_g; ++e) {
+                        const int32_t rs = pin_base + e;
+                        const uint64_t raw_offs = (uint64_t) loc.file_offs + (uint64_t) e * (uint64_t) loc.stride;
+                        const uint64_t align_offs = raw_offs & ~uint64_t(4095);
+                        const uint16_t head_pad = (uint16_t) (raw_offs - align_offs);
+                        const uint32_t valid_len = (uint32_t) loc.stride;
+                        const uint32_t align_len = (uint32_t) (((size_t) head_pad + (size_t) valid_len + 4095u) & ~size_t(4095));
+                        g.ram_head_pad[(size_t) rs * n_parts + ip] = head_pad;
+                        uint8_t * dst = nvme_ram_slot_ptr(g, rs, ip);
+                        ops.push_back({ loc.file_idx, align_offs, dst, align_len, (uint32_t) ((size_t) head_pad + (size_t) valid_len) });
+                    }
+                }
+            }
+        }
+
+        const size_t total_ops = ops.size();
+        const size_t max_qd = 32;
+        size_t next_idx = 0;
+        size_t done_ops = 0;
+        size_t total_bytes = 0;
+        while (done_ops < total_ops) {
+            bool queued = false;
+            while (next_idx < total_ops && nvme_ring.inflight() < max_qd) {
+                const preload_op & op = ops[next_idx];
+                if (!nvme_ring.enqueue_read(op.file_idx, op.align_offs, op.dst, op.align_len, (uint64_t) next_idx)) {
+                    GGML_ABORT("jt_nvme: preload io_uring enqueue_read failed op=%zu", next_idx);
+                }
+                total_bytes += op.align_len;
+                ++next_idx;
+                queued = true;
+            }
+            if (queued) {
+                nvme_ring.submit(0);
+            }
+            nvme_cqe_buf.clear();
+            const size_t n = nvme_ring.reap(nvme_cqe_buf, true);
+            for (size_t i = 0; i < n; ++i) {
+                const auto & cqe = nvme_cqe_buf[i];
+                const size_t idx = (size_t) cqe.user_data;
+                GGML_ASSERT(idx < total_ops);
+                const preload_op & op = ops[idx];
+                if (cqe.res < (int32_t) op.min_valid) {
+                    if (!nvme_ring.pread_exact(op.file_idx, op.align_offs, op.dst, op.align_len, op.min_valid)) {
+                        GGML_ABORT("jt_nvme: preload read failure (cqe=%d) op=%zu offs=%llu len=%u",
+                                cqe.res, idx, (unsigned long long) op.align_offs, op.align_len);
+                    }
+                }
+                ++done_ops;
+            }
+        }
+
+        const uint64_t dt_us = (uint64_t) std::max<int64_t>(1, ggml_time_us() - t0);
+        nvme_preload_us += dt_us;
+        const double dt_s = (double) dt_us / 1e6;
+        const double gbps = ((double) total_bytes / 1e9) / dt_s;
+        LLAMA_LOG_INFO("jt_nvme: preloaded %d pinned slots (%.2f GiB, %zu ops) in %.2f s (%.2f GB/s)\n",
+                g.n_ram_pin_slots, total_bytes / 1073741824.0, total_ops, dt_s, gbps);
+    }
     std::vector<device> devices;
     std::vector<group> groups;
     std::vector<layer> layers;
@@ -299,6 +906,112 @@ struct llama_moe_cache::impl {
             throw std::invalid_argument("MoE cache CPU share must be finite and in [0,1]");
         }
         if (cpu_share_q16 == 0) cpu_share = 0.0;
+        if (const char * env_xr = std::getenv("JT_MOE_XRAY")) {
+            xray_enabled = std::atoi(env_xr) != 0;
+            if (xray_enabled) {
+                xray_rank_hits.assign((size_t) std::max(1, n_expert_used), 0);
+                xray_rank_misses.assign((size_t) std::max(1, n_expert_used), 0);
+                xray_layer_hits.assign(model.layers.size(), 0);
+                xray_layer_misses.assign(model.layers.size(), 0);
+            }
+        }
+        if (const char * env_auto = std::getenv("JT_AUTO")) {
+            jt_auto = std::atoi(env_auto) != 0;
+        }
+        if (const char * env_ad = std::getenv("JT_AUTO_DEBUG")) {
+            auto_debug = std::atoi(env_ad) != 0;
+        }
+        if (const char * env_lap = std::getenv("JT_LOOKAHEAD_PREFETCH")) {
+            la_manual_prefetch = true;
+            la_prefetch_max = std::max(0, std::atoi(env_lap));
+        }
+        if (const char * env_lak = std::getenv("JT_LOOKAHEAD_TOPK")) {
+            la_topk_override = std::max(0, std::atoi(env_lak));
+        }
+        if (const char * env_lam = std::getenv("JT_LOOKAHEAD_MARGIN")) {
+            la_margin_tau = std::strtof(env_lam, nullptr);
+        } else if (jt_auto && la_topk_override == 0) {
+            // default margin under JT_AUTO=1; 0.05 adapts to any K without hardcoding K-2
+            la_margin_tau = 0.05f;
+        }
+        if (const char * env_lad = std::getenv("JT_LOOKAHEAD_DEBUG")) {
+            la_debug = std::atoi(env_lad) != 0;
+        }
+        if (const char * env_ps = std::getenv("JT_PREFILL_STREAM")) {
+            prefill_stream_enabled = std::atoi(env_ps) != 0;
+        }
+        if (const char * env_pc = std::getenv("JT_PREFILL_CHUNK")) {
+            int c = std::atoi(env_pc);
+            prefill_chunk = (c <= 0) ? 0 : std::max(64, (c / 64) * 64);
+        }
+        if (const char * env_sv = std::getenv("JT_PREFILL_SEED_VRAM")) {
+            prefill_seed_vram_cfg = std::max(0, std::atoi(env_sv));
+        }
+        if (const char * env_sr = std::getenv("JT_PREFILL_SEED_RAM")) {
+            prefill_seed_ram_cfg = std::max(0, std::atoi(env_sr));
+        }
+        if (const char * env_psd = std::getenv("JT_PREFILL_STREAM_DEBUG")) {
+            prefill_stream_debug = std::atoi(env_psd) != 0;
+        }
+        if (const char * env_uf = std::getenv("JT_NVME_URING_FIXED")) {
+            nvme_uring_fixed = std::atoi(env_uf) != 0;
+        }
+        if (const char * env_gs = std::getenv("JT_PREFILL_GGUF_SLAB")) {
+            prefill_gguf_slab_enabled = std::atoi(env_gs) != 0;
+        }
+        if (const char * env_sm = std::getenv("JT_PREFILL_SLAB_MIB")) {
+            prefill_slab_mib = std::clamp<int32_t>(std::atoi(env_sm), 1, 4);
+        }
+        if (const char * env_smt = std::getenv("JT_PREFILL_SLAB_MIN_T")) {
+            prefill_slab_min_t = std::max<int32_t>(33, std::atoi(env_smt));
+        }
+        if (const char * env_qd = std::getenv("JT_PREFILL_QD")) {
+            prefill_qd = std::clamp<int32_t>(std::atoi(env_qd), 4, STREAM_BOUNCE_SLOTS);
+        }
+        if (const char * env_sr = std::getenv("JT_NVME_STRIPE_RATIO")) {
+            stripe_ratio = std::clamp<float>(std::strtof(env_sr, nullptr), 0.0f, 0.90f);
+        }
+        if (const char * env_sqd = std::getenv("JT_NVME_STRIPE_QD")) {
+            stripe_qd = std::clamp<int32_t>(std::atoi(env_sqd), 2, 32);
+        }
+        if (const char * env_rb = std::getenv("JT_CACHE_ROUTER_BIAS")) {
+            cache_router_bias = std::strtof(env_rb, nullptr);
+        }
+        if (const char * env_rrb = std::getenv("JT_CACHE_ROUTER_RAM_BIAS")) {
+            cache_router_ram_bias = std::strtof(env_rrb, nullptr);
+        }
+        cache_router_bias_enabled = (cache_router_bias > 0.0f || cache_router_ram_bias > 0.0f);
+        if (cache_router_bias_enabled) {
+            cache_router_layer_mask.assign(model.layers.size(), 1);
+            if (const char * env_rl = std::getenv("JT_CACHE_ROUTER_LAYERS"); env_rl && *env_rl) {
+                cache_router_layer_mask.assign(model.layers.size(), 0);
+                const char * p = env_rl;
+                while (*p) {
+                    while (*p == ',' || *p == ' ' || *p == ';') ++p;
+                    if (!*p) break;
+                    char * e1 = nullptr;
+                    long a = std::strtol(p, &e1, 10);
+                    if (e1 == p) break;
+                    long b = a;
+                    if (*e1 == '-') {
+                        char * e2 = nullptr;
+                        b = std::strtol(e1 + 1, &e2, 10);
+                        p = e2;
+                    } else {
+                        p = e1;
+                    }
+                    for (long l = std::max<long>(0, a); l <= std::min<long>((long) model.layers.size() - 1, b); ++l) {
+                        cache_router_layer_mask[(size_t) l] = 1;
+                    }
+                }
+            }
+        }
+        if (la_manual_prefetch) {
+            la_graph_active = (la_prefetch_max > 0);
+        } else {
+            // stay off for 2 warmup decode tokens under JT_AUTO so we measure clean compute time first
+            la_graph_active = false;
+        }
         token_geometry_maps = policy == LLAMA_MOE_CACHE_POLICY_CLASSLRU || cpu_share_q16 != 0;
         if (model.hparams.n_expert == 0 || n_expert_used <= 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
@@ -332,7 +1045,38 @@ struct llama_moe_cache::impl {
         };
         auto experts_of = [&](const llama_layer & layer) { return layer_experts(model, layer, cols_view); };
 
+        // keep hard-bypassed layers out of cache groups so VRAM/RAM goes to active layers
+        std::vector<uint8_t> bypass_layer_mask(model.layers.size(), 0);
+        const bool bypass_decode_only = []() {
+            const char * v = std::getenv("JT_BYPASS_DECODE_ONLY");
+            return v && *v && std::atoi(v) != 0;
+        }();
+        if (!bypass_decode_only) {
+            if (const char * env = std::getenv("JT_BYPASS_LAYERS"); env && *env) {
+                const char * p = env;
+                while (*p) {
+                    while (*p == ',' || *p == ' ' || *p == ';') ++p;
+                    if (!*p) break;
+                    char * end1 = nullptr;
+                    long a = std::strtol(p, &end1, 10);
+                    if (end1 == p) break;
+                    long b = a;
+                    if (*end1 == '-') {
+                        char * end2 = nullptr;
+                        b = std::strtol(end1 + 1, &end2, 10);
+                        p = end2;
+                    } else {
+                        p = end1;
+                    }
+                    for (long l = std::max<long>(0, a); l <= std::min<long>((long) model.layers.size() - 1, b); ++l) {
+                        bypass_layer_mask[(size_t) l] = 1;
+                    }
+                }
+            }
+        }
+
         for (size_t il = 0; il < model.layers.size(); ++il) {
+            if (bypass_layer_mask[il]) continue;
             auto experts = experts_of(model.layers[il]);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), is_host_weight)) continue;
             if (!std::all_of(experts.begin(), experts.end(), [&](const ggml_tensor * t) {
@@ -366,6 +1110,14 @@ struct llama_moe_cache::impl {
                 if (same) owner = jl;
             }
             layers[il].owner = owner;
+            const auto & ml = model.layers[il];
+            const bool no_bias = !ml.ffn_gate_exps_b && !ml.ffn_down_exps_b && !ml.ffn_up_exps_b && !ml.ffn_up_gate_exps_b;
+            const bool quant_ok = std::all_of(experts.begin(), experts.end(), [](const ggml_tensor * t) {
+                return ggml_is_quantized(t->type) &&
+                       t->type != GGML_TYPE_F8_E4M3_KS && t->type != GGML_TYPE_F8_E4M3_B128 &&
+                       t->type != GGML_TYPE_IQ3_NT && t->type != GGML_TYPE_IQ4_NT;
+            });
+            layers[il].zero_skip_safe = no_bias && quant_ok && model.nt_exact_map.empty();
             it->layers.push_back((int32_t) il);
             if (owner == (int32_t) il) {
                 ++it->n_owners;
@@ -429,19 +1181,80 @@ struct llama_moe_cache::impl {
                 g.cpu_share_enabled = g.n_slots >= n_expert_used;
             }
             if (!g.cpu_share_enabled) {
-                g.zero_slots = 0;
+                const char * env_smm = std::getenv("JT_SPEC_CACHE_MAX_MISSES");
+                const char * env_sar = std::getenv("JT_SPEC_ADMIT_MAX_RANK");
+                const char * env_srp = std::getenv("JT_SPEC_RANK_PRIORITY");
+                if (env_smm) {
+                    spec_cache_max_misses = std::atoi(env_smm);
+                    spec_manual_override = true;
+                }
+                if (env_sar) {
+                    spec_admit_max_rank = std::atoi(env_sar);
+                    spec_manual_override = true;
+                }
+                if (env_srp) {
+                    spec_rank_priority = std::atoi(env_srp) != 0;
+                    spec_manual_override = true;
+                }
+                if (const char * env_zs = std::getenv("JT_ZERO_SKIP"); env_zs && *env_zs) {
+                    zero_skip_enabled = std::atoi(env_zs) != 0;
+                }
+                if (const char * env_amr = std::getenv("JT_CACHE_ADMIT_MAX_RANK")) {
+                    cache_admit_max_rank = std::atoi(env_amr);
+                }
+                if (const char * env_pel = std::getenv("JT_CACHE_PROTECT_EDGE_LAYERS")) {
+                    cache_protect_edge_layers = std::max(0, std::atoi(env_pel));
+                }
+                if (const char * env_nram = std::getenv("JT_NVME_RAM_MIB")) {
+                    const long long mib = std::atoll(env_nram);
+                    nvme_ram_budget_bytes = mib > 0 ? (size_t) mib * 1048576ULL : 0ULL;
+                }
+                if (const char * env_npf = std::getenv("JT_NVME_PREFETCH")) {
+                    nvme_prefetch_max = std::atoi(env_npf);
+                }
+                if (const char * env_ntau = std::getenv("JT_NVME_PREFETCH_TAU")) {
+                    nvme_pf_margin_tau = std::strtof(env_ntau, nullptr);
+                }
+                if (const char * env_nrd = std::getenv("JT_NVME_RD_ADMIT_MAX_RANK")) {
+                    nvme_rd_admit_max_rank = std::atoi(env_nrd);
+                }
+                if (const char * env_ndbg = std::getenv("JT_NVME_DEBUG")) {
+                    nvme_debug = std::atoi(env_ndbg) != 0;
+                }
+                const bool has_depth_rd_sched = []() {
+                    const char * e = std::getenv("JT_DEPTH_RD_SCHEDULE");
+                    return e && *e;
+                }();
+                const bool need_zero_slots =
+                    (jt_auto && !spec_manual_override) ||
+                    (spec_cache_max_misses >= 0) ||
+                    (spec_admit_max_rank >= 0) ||
+                    has_depth_rd_sched ||
+                    (cache_admit_max_rank > 0 && cache_admit_max_rank < n_expert_used) ||
+                    (model.has_nvme_experts() && nvme_rd_admit_max_rank > 0 && nvme_rd_admit_max_rank < n_expert_used);
+                g.zero_slots = (need_zero_slots &&
+                        n_expert_used <= llama_moe_cache_policy_detail::state::max_zero_slots)
+                    ? n_expert_used : 0;
                 g.n_slots = 0;
-                while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1, 0) <= budget) ++g.n_slots;
+                while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1, g.zero_slots) <= budget) ++g.n_slots;
+            }
+            for (int32_t il : g.layers) {
+                if (first_cached_layer < 0 || il < first_cached_layer) first_cached_layer = il;
+                if (last_cached_layer  < 0 || il > last_cached_layer)  last_cached_layer  = il;
             }
             if (g.n_slots < n_expert_used) {
                 LLAMA_LOG_WARN("%s: cache budget leaves %zu expert layers uncached because they cannot hold one token\n", __func__, g.layers.size());
                 g.n_slots = 0;
                 continue;
             }
+            g.coverage = (g.n_owners > 0 && n_expert > 0)
+                    ? (double) g.n_slots / ((double) g.n_owners * (double) n_expert)
+                    : 0.0;
+            total_cached_layers += (int32_t) g.layers.size();
             g.cache.init((int32_t) layers.size(), n_expert, g.n_slots,
                     policy == LLAMA_MOE_CACHE_POLICY_CLASSLRU ? llama_moe_cache_policy_detail::kind::classlru : llama_moe_cache_policy_detail::kind::lru);
             const size_t n_cols_parts = std::count_if(g.ref.begin(), g.ref.end(), [&](const ggml_tensor * t) { return is_nt_cols_view(t); });
-            device_tensor_counts[g.device] += g.ref.size() * (1 + g.n_owners) + n_cols_parts * g.n_owners;
+            device_tensor_counts[g.device] += g.ref.size() * (3 + g.n_owners) + n_cols_parts * g.n_owners + (cache_router_bias_enabled ? (size_t) g.n_owners : 0u);
             host_layer_count += g.layers.size() * (g.cpu_share_enabled ? 5 : 1);
         }
         if (host_layer_count == 0) throw std::runtime_error("MoE cache budget is too small to hold one token");
@@ -467,9 +1280,42 @@ struct llama_moe_cache::impl {
                 ggml_format_name(bank, "moe_cache.%s", t->name);
                 g.banks.push_back(bank);
             }
-            for (int32_t il : g.layers) {
+            // alias streaming bank views into g.banks ([0..E-1] and [E..2E-1] when double-buffered) so prefill needs 0 extra VRAM
+            const int32_t ne_stream = (int32_t) g.ref[0]->ne[2];
+            const bool types_stream_ok = std::all_of(g.banks.begin(), g.banks.end(), [](const ggml_tensor * b) {
+                return b->type != GGML_TYPE_NVFP4_KS && b->type != GGML_TYPE_F8_E4M3_KS && b->type != GGML_TYPE_F8_E4M3_B128;
+            });
+            g.stream_eligible = prefill_stream_enabled && !g.cpu_share_enabled &&
+                    g.n_slots >= ne_stream && ne_stream > 0 && types_stream_ok &&
+                    model.nt_exact_map.empty()
+#ifdef GGML_USE_CUDA
+                    && d.backend != nullptr && ggml_backend_is_cuda(d.backend)
+#else
+                    && false
+#endif
+                    ;
+            if (g.stream_eligible) {
+                g.stream_double_buf = (g.n_slots >= 2 * ne_stream);
+                g.stream_reserved_slots = g.stream_double_buf ? (2 * ne_stream) : ne_stream;
+                g.stream_warm_slots = g.n_slots - g.stream_reserved_slots;
+                for (int b = 0; b < 2; ++b) {
+                    const size_t slot_off = (b == 1 && g.stream_double_buf) ? (size_t) ne_stream : 0u;
+                    g.stream_views[b].reserve(g.banks.size());
+                    for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                        ggml_tensor * bank = g.banks[ip];
+                        ggml_tensor * sv = ggml_view_3d(d.ctx.get(), bank, bank->ne[0], bank->ne[1],
+                                ne_stream, bank->nb[1], bank->nb[2], slot_off * bank->nb[2]);
+                        ggml_format_name(sv, "moe_stream%d.%s", b, bank->name);
+                        g.stream_views[b].push_back(sv);
+                    }
+                }
+            }
+            for (size_t gi = 0; gi < g.layers.size(); ++gi) {
+                const int32_t il = g.layers[gi];
                 layer & l = layers[il];
                 l.group = (int32_t) (&g - groups.data());
+                l.stream_idx = (int32_t) gi;
+                l.next_stream_il = (gi + 1 < g.layers.size()) ? g.layers[gi + 1] : -1;
                 l.experts = experts_of(model.layers[il]);
                 if (l.owner != il) {
                     // Owner comes first in g.layers; reuse its cached views.
@@ -479,6 +1325,7 @@ struct llama_moe_cache::impl {
                         GGML_ASSERT(it_binding != bindings.end());
                         bindings[l.experts[ip]] = it_binding->second;
                     }
+                    l.router_bias = o.router_bias;
                 } else {
                     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                         ggml_tensor * bank = g.banks[ip];
@@ -496,6 +1343,10 @@ struct llama_moe_cache::impl {
                             ggml_format_name(cached_2d, "moe_cache.%s", l.experts[ip]->name);
                             bindings[l.experts[ip]->view_src] = { il, (int32_t) ip, cached_2d };
                         }
+                    }
+                    if (cache_router_bias_enabled && il >= 0 && (size_t) il < cache_router_layer_mask.size() && cache_router_layer_mask[(size_t) il]) {
+                        l.router_bias = ggml_new_tensor_1d(d.ctx.get(), GGML_TYPE_F32, g.ref[0]->ne[2]);
+                        ggml_format_name(l.router_bias, "moe_cache.router_bias-%d", il);
                     }
                 }
                 if (l.owner != il) {
@@ -575,9 +1426,401 @@ struct llama_moe_cache::impl {
         }
         LLAMA_LOG_INFO("%s: active MoE cache policy: %s\n", __func__,
                 policy == LLAMA_MOE_CACHE_POLICY_CLASSLRU ? "classlru" : "lru");
+        // set up 3-tier NVMe io_uring + pinned RAM LRU
+        if (model.has_nvme_experts()) {
+            size_t total_nvme_host_bytes = 0;
+            for (group & g : groups) {
+                if (g.n_slots <= 0 || g.layers.empty()) continue;
+                bool any_nvme = false;
+                for (int32_t il : g.layers) {
+                    layer & l = layers[(size_t) il];
+                    bool layer_nvme = !l.experts.empty();
+                    for (const ggml_tensor * w : l.experts) {
+                        if (!model.nvme_expert_locs.count(w)) { layer_nvme = false; break; }
+                    }
+                    if (layer_nvme) {
+                        l.nvme_locs.clear();
+                        l.nvme_locs.reserve(l.experts.size());
+                        for (const ggml_tensor * w : l.experts) {
+                            l.nvme_locs.push_back(model.nvme_expert_locs.at(w));
+                        }
+                        any_nvme = true;
+                    }
+                }
+                if (any_nvme) {
+                    g.nvme_backed = true;
+                    total_nvme_host_bytes += g.host_bytes;
+                }
+            }
+            if (total_nvme_host_bytes > 0) {
+                struct epack_header {
+                    char     magic[8];
+                    uint32_t version;
+                    uint32_t n_layers;
+                    uint32_t n_expert;
+                    uint32_t n_parts;
+                    uint64_t record_stride;
+                    uint64_t data_offset;
+                    uint64_t read_len;
+                    uint64_t part_sizes[4];
+                    uint64_t part_offs[4];
+                };
+                epack_header ep_hdr = {};
+                bool have_epack = false;
+                uint16_t ep_file_idx = 0;
+                std::vector<std::string> nvme_paths = model.nvme_file_paths;
+                if (const char * env_ep = std::getenv("JT_NVME_EPACK"); env_ep && *env_ep) {
+                    if (FILE * fp = std::fopen(env_ep, "rb")) {
+                        if (std::fread(&ep_hdr, sizeof(ep_hdr), 1, fp) == 1 &&
+                                std::memcmp(ep_hdr.magic, "JTEPK001", 8) == 0 &&
+                                ep_hdr.version == 1 && ep_hdr.n_parts > 0 && ep_hdr.n_parts <= 4 &&
+                                (ep_hdr.data_offset & 4095u) == 0 && (ep_hdr.record_stride & 4095u) == 0 &&
+                                (ep_hdr.read_len & 4095u) == 0 && ep_hdr.read_len <= ep_hdr.record_stride) {
+                            ep_file_idx = (uint16_t) nvme_paths.size();
+                            nvme_paths.emplace_back(env_ep);
+                            have_epack = true;
+                        } else {
+                            LLAMA_LOG_WARN("jt_nvme: invalid JT_NVME_EPACK header in %s (ignoring)\n", env_ep);
+                        }
+                        std::fclose(fp);
+                    } else {
+                        LLAMA_LOG_WARN("jt_nvme: cannot open JT_NVME_EPACK=%s (falling back to GGUF)\n", env_ep);
+                    }
+                }
+                if (!nvme_ring.init(nvme_paths, 256, true)) {
+                    throw std::runtime_error("jt_nvme: failed to initialize NVMe io_uring reader");
+                }
+                if (nvme_uring_fixed) {
+                    nvme_was_fixed_fd = nvme_ring.register_files();
+                }
+                if (stripe_ratio > 0.0f) {
+                    if (const char * env_sf = std::getenv("JT_NVME_STRIPE_FILE"); env_sf && *env_sf) {
+                        if (FILE * sfp = std::fopen(env_sf, "rb")) {
+                            stripe_file_header shdr = {};
+                            if (std::fread(&shdr, sizeof(shdr), 1, sfp) == 1 &&
+                                    std::memcmp(shdr.magic, "JTSTRP01", 8) == 0 &&
+                                    shdr.version == 1 &&
+                                    shdr.slab_mib == (uint32_t) prefill_slab_mib &&
+                                    shdr.n_entries > 0 &&
+                                    (shdr.data_offset & 4095u) == 0) {
+                                std::vector<stripe_entry> raw_entries(shdr.n_entries);
+                                if (std::fseek(sfp, 4096, SEEK_SET) == 0 &&
+                                        std::fread(raw_entries.data(), sizeof(stripe_entry), shdr.n_entries, sfp) == shdr.n_entries) {
+                                    if (stripe_ring.init({ std::string(env_sf) }, 128, true)) {
+                                        if (nvme_uring_fixed) {
+                                            stripe_was_fixed_fd = stripe_ring.register_files();
+                                        }
+                                        stripe_layer_entries.assign(layers.size(), {});
+                                        for (const auto & e : raw_entries) {
+                                            if (e.layer_id < stripe_layer_entries.size() && (e.dst_offs & 4095u) == 0) {
+                                                stripe_layer_entries[e.layer_id].push_back(e);
+                                            }
+                                        }
+                                        for (auto & vec : stripe_layer_entries) {
+                                            std::sort(vec.begin(), vec.end(), [](const stripe_entry & a, const stripe_entry & b) {
+                                                if (a.part_idx != b.part_idx) return a.part_idx < b.part_idx;
+                                                return a.src_align_offs < b.src_align_offs;
+                                            });
+                                        }
+                                        stripe_cqe_buf.reserve(64);
+                                        stripe_enabled = true;
+                                        LLAMA_LOG_INFO("jt_nvme_stripe: enabled file=%s entries=%u ratio=%.3f qd=%d slab_mib=%u uring=%d direct=%d fixed_fd=%d\n",
+                                                env_sf, shdr.n_entries, (double) stripe_ratio, stripe_qd, shdr.slab_mib,
+                                                (int) stripe_ring.is_uring(), (int) stripe_ring.is_direct(), (int) stripe_was_fixed_fd);
+                                    } else {
+                                        LLAMA_LOG_WARN("jt_nvme_stripe: failed to init secondary io_uring for %s (continuing single-drive)\n", env_sf);
+                                    }
+                                } else {
+                                    LLAMA_LOG_WARN("jt_nvme_stripe: failed reading %u stripe entries from %s\n", shdr.n_entries, env_sf);
+                                }
+                            } else {
+                                LLAMA_LOG_WARN("jt_nvme_stripe: invalid header or slab_mib mismatch in %s (expected slab_mib=%d)\n",
+                                        env_sf, prefill_slab_mib);
+                            }
+                            std::fclose(sfp);
+                        } else {
+                            LLAMA_LOG_WARN("jt_nvme_stripe: cannot open JT_NVME_STRIPE_FILE=%s (continuing single-drive)\n", env_sf);
+                        }
+                    }
+                }
+                nvme_enabled = true;
+                nvme_was_uring = nvme_ring.is_uring();
+                nvme_was_direct = nvme_ring.is_direct();
+                nvme_meta_pool.resize(512);
+                nvme_meta_free.reserve(512);
+                for (size_t k = 512; k > 0; --k) nvme_meta_free.push_back((uint16_t) (k - 1));
+                nvme_cqe_buf.reserve(128);
+
+                std::vector<uint8_t> pin_layer_mask(layers.size(), 0);
+                if (const char * env_pin = std::getenv("JT_NVME_PIN_LAYERS"); env_pin && *env_pin) {
+                    const char * p = env_pin;
+                    while (*p) {
+                        while (*p == ',' || *p == ' ' || *p == ';') ++p;
+                        if (!*p) break;
+                        char * end1 = nullptr;
+                        long a = std::strtol(p, &end1, 10);
+                        if (end1 == p) break;
+                        long b = a;
+                        if (*end1 == '-') {
+                            char * end2 = nullptr;
+                            b = std::strtol(end1 + 1, &end2, 10);
+                            p = end2;
+                        } else {
+                            p = end1;
+                        }
+                        for (long l = std::max<long>(0, a); l <= std::min<long>((long) layers.size() - 1, b); ++l) {
+                            pin_layer_mask[(size_t) l] = 1;
+                        }
+                    }
+                }
+
+                for (group & g : groups) {
+                    if (!g.nvme_backed) continue;
+                    const size_t n_parts = g.banks.size();
+                    const int32_t ne_g = (int32_t) g.ref[0]->ne[2];
+                    bool use_ep = false;
+                    if (have_epack && (uint32_t) g.n_owners == ep_hdr.n_layers &&
+                            (uint32_t) ne_g == ep_hdr.n_expert && (uint32_t) n_parts == ep_hdr.n_parts) {
+                        use_ep = true;
+                        for (size_t ip = 0; ip < n_parts; ++ip) {
+                            if (g.banks[ip]->nb[2] != ep_hdr.part_sizes[ip]) { use_ep = false; break; }
+                        }
+                    }
+                    g.ram_part_stride.resize(n_parts);
+                    g.ram_part_offset.resize(n_parts);
+                    size_t per_slot_bytes = 0;
+                    if (use_ep) {
+                        g.epack_enabled       = true;
+                        g.epack_file_idx      = ep_file_idx;
+                        g.epack_data_offset   = ep_hdr.data_offset;
+                        g.epack_record_stride = ep_hdr.record_stride;
+                        g.epack_read_len      = (uint32_t) ep_hdr.read_len;
+                        g.epack_slot_stride   = (size_t) ((ep_hdr.read_len + 4095u) & ~4095u);
+                        g.epack_part_offs.resize(n_parts);
+                        for (size_t ip = 0; ip < n_parts; ++ip) {
+                            g.epack_part_offs[ip] = (size_t) ep_hdr.part_offs[ip];
+                            g.ram_part_stride[ip] = g.epack_slot_stride;
+                            g.ram_part_offset[ip] = g.epack_part_offs[ip];
+                        }
+                        per_slot_bytes = g.epack_slot_stride;
+                        nvme_was_epack = true;
+                    } else {
+                        for (size_t ip = 0; ip < n_parts; ++ip) {
+                            // extra 4k headroom for O_DIRECT head_pad alignment
+                            const size_t s = ((g.banks[ip]->nb[2] + 4096u + 4095u) & ~size_t(4095));
+                            g.ram_part_stride[ip] = s;
+                            per_slot_bytes += s;
+                        }
+                    }
+                    const int32_t max_ram_slots = (int32_t) std::min<size_t>(INT32_MAX, (size_t) g.n_owners * (size_t) ne_g);
+                    // enough slots so a T=32 ubatch + lookahead won't deadlock
+                    const int32_t min_ram_slots = std::min<int32_t>(max_ram_slots,
+                            std::max<int32_t>(64, std::min<int32_t>(ne_g, (int32_t) (32 * n_expert_used)) + 32));
+                    const size_t g_ram_budget = (size_t) ((double) nvme_ram_budget_bytes *
+                            ((double) g.host_bytes / (double) total_nvme_host_bytes));
+                    int32_t want_slots = per_slot_bytes > 0 ? (int32_t) (g_ram_budget / per_slot_bytes) : min_ram_slots;
+                    const int32_t total_ram_slots = std::clamp<int32_t>(want_slots, min_ram_slots, max_ram_slots);
+
+                    std::vector<int32_t> pin_owners;
+                    for (int32_t il : g.layers) {
+                        if (layers[(size_t) il].owner == il && pin_layer_mask[(size_t) il]) {
+                            pin_owners.push_back(il);
+                        }
+                    }
+                    if (!pin_owners.empty()) {
+                        size_t max_pin_owners = pin_owners.size();
+                        while (max_pin_owners > 0) {
+                            const int64_t need_pin = (int64_t) max_pin_owners * (int64_t) ne_g;
+                            const bool all_pinned = ((int32_t) max_pin_owners == g.n_owners);
+                            const int32_t min_dyn = all_pinned ? 0 : min_ram_slots;
+                            if (need_pin + (int64_t) min_dyn <= (int64_t) total_ram_slots) break;
+                            --max_pin_owners;
+                        }
+                        if (max_pin_owners < pin_owners.size()) {
+                            LLAMA_LOG_WARN("jt_nvme: RAM budget (%d slots) fits %zu/%zu requested pinned layers while preserving %d dynamic slots; truncating\n",
+                                    total_ram_slots, max_pin_owners, pin_owners.size(), min_ram_slots);
+                            pin_owners.resize(max_pin_owners);
+                        }
+                    }
+                    g.n_ram_pin_slots = (int32_t) pin_owners.size() * ne_g;
+                    g.n_ram_slots = total_ram_slots - g.n_ram_pin_slots;
+                    g.n_unpinned_owners = std::max<int32_t>(0, g.n_owners - (int32_t) pin_owners.size());
+                    g.ram_pin_base.assign(layers.size(), -1);
+                    for (size_t pi = 0; pi < pin_owners.size(); ++pi) {
+                        g.ram_pin_base[(size_t) pin_owners[pi]] = g.n_ram_slots + (int32_t) pi * ne_g;
+                    }
+                    nvme_pin_layers_count += pin_owners.size();
+                    nvme_pin_bytes += (size_t) g.n_ram_pin_slots * per_slot_bytes;
+
+                    size_t off = 0;
+                    if (use_ep) {
+                        off = (size_t) total_ram_slots * g.epack_slot_stride;
+                    } else {
+                        for (size_t ip = 0; ip < n_parts; ++ip) {
+                            g.ram_part_offset[ip] = off;
+                            off += (size_t) total_ram_slots * g.ram_part_stride[ip];
+                        }
+                    }
+                    const size_t alloc_bytes = off + 4096u;
+#ifdef GGML_USE_CUDA
+                    ggml_backend_buffer_type_t ram_buft = ggml_backend_cuda_host_buffer_type();
+#else
+                    ggml_backend_buffer_type_t ram_buft = ggml_backend_cpu_buffer_type();
+#endif
+                    g.ram_buffer.reset(ggml_backend_buft_alloc_buffer(ram_buft, alloc_bytes));
+                    if (!g.ram_buffer) {
+                        throw std::runtime_error("jt_nvme: failed to allocate Tier-2 Pinned-RAM buffer");
+                    }
+                    uintptr_t raw_addr = (uintptr_t) ggml_backend_buffer_get_base(g.ram_buffer.get());
+                    g.ram_base_aligned = (uint8_t *) ((raw_addr + 4095u) & ~uintptr_t(4095));
+                    nvme_ram_total_bytes += alloc_bytes;
+
+                    g.ram_cache.init((int32_t) layers.size(), ne_g, g.n_ram_slots,
+                            policy == LLAMA_MOE_CACHE_POLICY_CLASSLRU ? llama_moe_cache_policy_detail::kind::classlru : llama_moe_cache_policy_detail::kind::lru);
+                    g.ram_slot_map_storage.assign(layers.size() * (size_t) ne_g, -1);
+                    for (int32_t il : g.layers) {
+                        const int32_t ow = layers[(size_t) il].owner;
+                        g.ram_cache.slot_map[(size_t) il] = g.ram_slot_map_storage.data() + (size_t) ow * (size_t) ne_g;
+                    }
+                    g.ram_head_pad.assign((size_t) total_ram_slots * n_parts, 0);
+                    g.ram_slot_inflight.assign((size_t) g.n_ram_slots, 0);
+                    g.ram_slot_pending_vram.assign((size_t) g.n_ram_slots, -1);
+                    g.ram_slot_h2d_gen.assign((size_t) g.n_ram_slots, 0);
+                    g.ram_slot_is_pf.assign((size_t) g.n_ram_slots, 0);
+
+                    const double ram_cov = 100.0 * (double) total_ram_slots / ((double) g.n_owners * (double) ne_g);
+                    LLAMA_LOG_INFO("jt_nvme: Tier-2 Pinned-RAM %s: %.2f GiB, %d slots (%d dyn + %d pinned [%zu layers, %.2f GiB], %.1f%% RAM residency, %.2f MiB/slot, %d layers)\n",
+                            ggml_backend_buffer_name(g.ram_buffer.get()),
+                            alloc_bytes / 1073741824.0, total_ram_slots, g.n_ram_slots, g.n_ram_pin_slots,
+                            pin_owners.size(), ((size_t) g.n_ram_pin_slots * per_slot_bytes) / 1073741824.0,
+                            ram_cov, per_slot_bytes / 1048576.0, g.n_owners);
+                    if (g.n_ram_pin_slots > 0) {
+                        nvme_preload_pinned_layers(g);
+                    }
+                }
+            }
+        }
+        // quick <1ms PCIe H2D calibration on copy stream so prefetch budgets use real DMA latency
+        double cov_weighted_sum = 0.0;
+        size_t cov_layers_sum = 0;
+        size_t largest_group_layers = 0;
+        for (group & g : groups) {
+            if (g.n_slots <= 0 || g.layers.empty()) continue;
+            const layer & l0 = layers[g.layers[0]];
+            size_t exp_bytes = 0;
+            for (const ggml_tensor * w : l0.experts) exp_bytes += w->nb[2];
+            g.expert_bytes = exp_bytes;
+            cov_weighted_sum += g.coverage * (double) g.layers.size();
+            cov_layers_sum += g.layers.size();
+#ifdef GGML_USE_CUDA
+            if ((jt_auto || la_prefetch_max > 0 || g.nvme_backed) && !g.cpu_share_enabled && exp_bytes > 0) {
+                const device & d = devices[g.device];
+                if (d.backend && ggml_backend_is_cuda(d.backend) && !l0.experts.empty()) {
+                    // ~24 MiB differential probe (t_N - t_1) / (N - 1) cancels fixed cudaStreamSynchronize overhead
+                    int32_t max_e = std::min<int32_t>(g.n_slots, (int32_t) l0.experts[0]->ne[2]);
+                    if (g.nvme_backed) max_e = std::min<int32_t>(max_e, g.n_ram_slots + g.n_ram_pin_slots);
+                    const int32_t target_n = std::clamp<int32_t>((int32_t) ((24u * 1048576u) / exp_bytes) + 1, 5, 17);
+                    const int32_t n_probe = std::min<int32_t>(max_e, target_n);
+                    if (n_probe >= 2) {
+                        auto run_probe = [&](int32_t cnt) {
+                            for (size_t ip = 0; ip < l0.experts.size(); ++ip) {
+                                const ggml_tensor * w = l0.experts[ip];
+                                ggml_tensor * bank = g.banks[ip];
+                                const size_t stride = w->nb[2];
+                                for (int32_t e = 0; e < cnt; ++e) {
+                                    const uint8_t * src_p = g.nvme_backed
+                                            ? nvme_ram_slot_ptr(g, e, ip)
+                                            : ((const uint8_t *) w->data + (size_t) e * stride);
+                                    ggml_backend_cuda_set_tensor_async_copy(d.backend, bank,
+                                            src_p,
+                                            (size_t) e * stride, stride);
+                                }
+                            }
+                            ggml_backend_cuda_copy_stream_synchronize(d.backend);
+                        };
+                        run_probe(1); // warmup stream & DMA engine
+                        // min of 3 trials to dodge OS jitter
+                        double best_diff_us = 1e18;
+                        for (int tr = 0; tr < 3; ++tr) {
+                            const int64_t t1_0 = ggml_time_us();
+                            run_probe(1);
+                            const int64_t dt1 = std::max<int64_t>(1, ggml_time_us() - t1_0);
+                            const int64_t tn_0 = ggml_time_us();
+                            run_probe(n_probe);
+                            const int64_t dtn = std::max<int64_t>(dt1 + 1, ggml_time_us() - tn_0);
+                            const double diff = (double) (dtn - dt1);
+                            if (diff < best_diff_us) best_diff_us = diff;
+                        }
+                        const double n_diff = (double) (n_probe - 1);
+                        g.expert_dma_us = std::max(10.0, best_diff_us / n_diff);
+                        g.pcie_gbps = (n_diff * (double) exp_bytes) / (best_diff_us * 1e3);
+                    }
+                }
+            }
+#endif
+            if (g.layers.size() >= largest_group_layers && g.expert_bytes > 0) {
+                largest_group_layers = g.layers.size();
+                primary_expert_dma_us = g.expert_dma_us;
+                primary_pcie_gbps = g.pcie_gbps;
+            }
+        }
+        if (cov_layers_sum > 0) {
+            const double avg_cov = cov_weighted_sum / (double) cov_layers_sum;
+            ewma_hr_prior = std::clamp(avg_cov * 2.3, 0.25, 0.95);
+            ewma_hr = ewma_hr_prior;
+            ewma_m_layer = std::max(0.2, (double) n_expert_used * (1.0 - ewma_hr));
+            ewma_m_gate  = ewma_m_layer;
+            auto_spec_cm0 = (ewma_hr_prior >= 0.88);
+        }
+        if (jt_auto || auto_debug || la_debug) {
+            LLAMA_LOG_INFO("llama_moe_cache: jt_auto=%d pcie_cal=%.2f GB/s primary_expert_dma=%.1f us margin_tau=%.2f spec_auto=%d\n",
+                    (int) jt_auto, primary_pcie_gbps, primary_expert_dma_us, (double) la_margin_tau,
+                    (int) (jt_auto && !spec_manual_override));
+        }
+        if (prefill_stream_enabled) {
+            for (const group & g : groups) {
+                if (!g.stream_eligible) continue;
+                LLAMA_LOG_INFO("llama_moe_cache: jt_prefill_stream enabled=1 double_buf=%d bank_slots=%d warm_slots=%d chunk=%d seed_vram=%d seed_ram=%d nvme=%d fixed=%d gguf_slab=%d slab_mib=%d qd=%d\n",
+                        (int) g.stream_double_buf, g.stream_reserved_slots, g.stream_warm_slots,
+                        prefill_chunk, prefill_seed_vram_cfg, prefill_seed_ram_cfg, (int) g.nvme_backed,
+                        (int) nvme_uring_fixed, (int) prefill_gguf_slab_enabled, prefill_slab_mib, prefill_qd);
+            }
+        }
+        if (cache_router_bias_enabled) {
+            size_t n_biased = 0;
+            for (const layer & ly : layers) if (ly.router_bias != nullptr) ++n_biased;
+            LLAMA_LOG_INFO("llama_moe_cache: jt_cache_router_bias enabled=1 vram_bias=%.4f ram_bias=%.4f layers=%zu\n",
+                    (double) cache_router_bias, (double) cache_router_ram_bias, n_biased);
+        }
     }
 
-    ~impl() { log_stats(); }
+    ~impl() {
+        cancel_bg_stream_job();
+        if (bg_stream_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(bg_mtx);
+                bg_stop = true;
+            }
+            bg_cv.notify_all();
+            bg_stream_thread.join();
+        }
+        // drain in-flight NVMe DMAs before freeing pinned RAM!
+        if (stripe_enabled) {
+            stripe_ring.shutdown();
+        }
+        if (nvme_enabled) {
+            nvme_ring.shutdown();
+        }
+#ifdef GGML_USE_CUDA
+        for (device & d : devices) {
+            if ((d.copy_stream_pending || stream_pass_active) && d.backend && ggml_backend_is_cuda(d.backend)) {
+                ggml_backend_cuda_copy_stream_synchronize(d.backend);
+                d.copy_stream_pending = false;
+            }
+        }
+#endif
+        log_stats();
+    }
 
     ggml_backend * backend(int32_t il) const {
         if (il < 0 || (size_t) il >= layers.size() || layers[il].group < 0) return nullptr;
@@ -586,6 +1829,66 @@ struct llama_moe_cache::impl {
 
     bool requires_token_geometry_maps() const { return token_geometry_maps; }
 
+    bool prefill_stream_eligible(int32_t il, int64_t n_tokens) const {
+        if (!prefill_stream_enabled || n_tokens <= max_batch) return false;
+        if (il < 0 || (size_t) il >= layers.size() || layers[il].group < 0) return false;
+        return groups[layers[il].group].stream_eligible;
+    }
+
+    ggml_tensor * get_stream_experts(int32_t il, const ggml_tensor * t, int64_t n_tokens) const {
+        if (!t || il < 0 || (size_t) il >= layers.size()) return nullptr;
+        const layer & l = layers[il];
+        if (l.group < 0) return nullptr;
+        const group & g = groups[l.group];
+        if (!g.stream_eligible) return nullptr;
+        auto it = bindings.find(weight_of(t));
+        if (it == bindings.end()) return nullptr;
+        const int32_t part = it->second.part;
+        const bool use_double = g.stream_double_buf && (n_tokens >= 256);
+        const int32_t bank_idx = (use_double && (l.stream_idx & 1)) ? 1 : 0;
+        if (part < 0 || (size_t) part >= g.stream_views[bank_idx].size()) return nullptr;
+        return g.stream_views[bank_idx][(size_t) part];
+    }
+
+    void mark_layer_stream_mode(int32_t il, bool streaming) {
+        if (il >= 0 && (size_t) il < layers.size()) {
+            layers[(size_t) il].in_stream_graph = streaming;
+        }
+    }
+
+    int32_t prefill_chunk_size() const {
+        return prefill_stream_enabled ? prefill_chunk : 0;
+    }
+
+    ggml_tensor * get_router_bias(int32_t il, int64_t n_tokens) const {
+        if (!cache_router_bias_enabled || n_tokens < 1 || n_tokens > max_batch) return nullptr;
+        if (il < 0 || (size_t) il >= layers.size()) return nullptr;
+        return layers[(size_t) il].router_bias;
+    }
+
+    void update_router_bias(ggml_backend * backend, int32_t il) {
+        if (!cache_router_bias_enabled || !backend || il < 0 || (size_t) il >= layers.size()) return;
+        const layer & l = layers[(size_t) il];
+        if (!l.router_bias || l.group < 0) return;
+        const group & g = groups[(size_t) l.group];
+        const int32_t ne = g.cache.n_expert;
+        const int32_t * vram_slots = g.cache.slot_map[(size_t) l.owner];
+        const int32_t * ram_slots  = g.nvme_backed ? g.ram_cache.slot_map[(size_t) l.owner] : nullptr;
+        const int32_t   pin_base   = g.nvme_backed ? g.ram_pin_base[(size_t) l.owner] : -1;
+        router_bias_tmp.resize((size_t) ne);
+        for (int32_t e = 0; e < ne; ++e) {
+            if (vram_slots && vram_slots[e] >= 0) {
+                router_bias_tmp[(size_t) e] = cache_router_bias;
+            } else if (cache_router_ram_bias > 0.0f && g.nvme_backed &&
+                       (pin_base >= 0 || (ram_slots && ram_slots[e] >= 0 && g.ram_slot_inflight[(size_t) ram_slots[e]] == 0))) {
+                router_bias_tmp[(size_t) e] = cache_router_ram_bias;
+            } else {
+                router_bias_tmp[(size_t) e] = 0.0f;
+            }
+        }
+        ggml_backend_tensor_set_async(backend, l.router_bias, router_bias_tmp.data(), 0, (size_t) ne * sizeof(float));
+    }
+
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
         if (il < 0 || (size_t) il >= layers.size() || layers[il].group < 0) {
             ++incompatible_layer_skips;
@@ -593,7 +1896,14 @@ struct llama_moe_cache::impl {
         }
         const layer & l = layers[il];
         const group & g = groups[l.group];
-        if (n_tokens <= 0 || n_tokens > max_batch) {
+        if (n_tokens <= 0) {
+            ++incompatible_layer_skips;
+            return nullptr;
+        }
+        if (n_tokens > max_batch) {
+            if (g.stream_eligible && n_expert_used > 0) {
+                return l.slot_map;
+            }
             ++large_batch_skips;
             return nullptr;
         }
@@ -749,9 +2059,112 @@ struct llama_moe_cache::impl {
     }
 
     void begin_compute(bool track_single_token_decode) {
+        if (stream_pass_active) {
+            ggml_backend * be = (stream_active_group >= 0 && (size_t) stream_active_group < groups.size())
+                    ? devices[(size_t) groups[(size_t) stream_active_group].device].backend
+                    : nullptr;
+            finalize_stream_pass(be);
+        }
         if (periodic_enabled && ++periodic_graph_generation == 0) ++periodic_graph_generation;
         periodic_track_cpu = periodic_enabled && track_single_token_decode;
         for (layer & l : layers) l.share_planned = false;
+        la_pending_layer = -1;
+        la_pending_experts.clear();
+        prev_copy_il = -1;
+        prev_copy_exit_us = 0;
+        prev_copy_T = 0;
+        prev_copy_ondemand = 0;
+        prev_copy_prefetched = 0;
+        prev_prev_prefetched = 0;
+#ifdef GGML_USE_CUDA
+        for (device & d : devices) {
+            if (d.copy_stream_pending && d.backend && ggml_backend_is_cuda(d.backend)) {
+                ggml_backend_cuda_copy_stream_sync_to_compute(d.backend);
+                d.copy_stream_pending = false;
+            }
+        }
+#endif
+    }
+
+    void set_spec_verify(bool active) {
+        spec_verify_active = active;
+    }
+
+    bool lookahead_enabled() const {
+#ifdef GGML_USE_CUDA
+        return la_manual_prefetch ? (la_prefetch_max > 0) : jt_auto;
+#else
+        return false;
+#endif
+    }
+
+    bool lookahead_graph_active() const {
+#ifdef GGML_USE_CUDA
+        return lookahead_enabled() && la_graph_active;
+#else
+        return false;
+#endif
+    }
+
+    bool can_lookahead(int32_t il, int32_t next_il) const {
+#ifdef GGML_USE_CUDA
+        if (!lookahead_enabled()) return false;
+        if (il < 0 || next_il < 0 || (size_t) il >= layers.size() || (size_t) next_il >= layers.size()) return false;
+        const layer & l = layers[il];
+        const layer & nl = layers[next_il];
+        if (l.group < 0 || l.group != nl.group) return false;
+        if (l.owner == nl.owner) return false;
+        const group & g = groups[l.group];
+        if (g.cpu_share_enabled || g.n_slots <= 0) return false;
+        if (g.device < 0 || (size_t) g.device >= devices.size()) return false;
+        const device & d = devices[g.device];
+        return d.backend && ggml_backend_is_cuda(d.backend);
+#else
+        GGML_UNUSED(il);
+        GGML_UNUSED(next_il);
+        return false;
+#endif
+    }
+
+    int32_t compute_dynamic_p_budget(const group & g, int64_t T) const {
+        if (la_manual_prefetch) return la_prefetch_max;
+        const double t_exp = g.expert_dma_us > 1.0 ? g.expert_dma_us : primary_expert_dma_us;
+        double t_comp = (T >= 1 && T <= 16 && ewma_t_compute_us[T] > 0.0) ? ewma_t_compute_us[T] : 0.0;
+        if (t_comp <= 0.0) {
+            // Fallback to T=1 estimate scaled mildly by batch size until this T is observed
+            if (ewma_t_compute_us[1] > 0.0) {
+                t_comp = ewma_t_compute_us[1] * (1.0 + 0.35 * (double) std::max<int64_t>(0, T - 1));
+            } else {
+                t_comp = (T == 1) ? 200.0 : 400.0;
+            }
+        }
+        const int32_t p = (int32_t) std::ceil(t_comp / std::max(10.0, t_exp) - 0.05);
+        const int32_t p_cap = std::min<int32_t>(6, std::max<int32_t>(1, n_expert_used));
+        return std::clamp<int32_t>(p, 1, p_cap);
+    }
+
+    double router_overhead_us(int64_t T) const {
+        // rough overhead for norm+mul_mat+D2H+host top-K
+        return 10.0 + 18.0 * ((double) n_expert / 512.0) * (1.0 + 0.15 * (double) std::max<int64_t>(0, T - 1));
+    }
+
+    int32_t lookahead_topk(int32_t n_exp_used) const {
+        if (la_topk_override > 0) return std::min<int32_t>(n_expert, la_topk_override);
+        // default to top-(K-2), good precision without flooding PCIe
+        return std::min<int32_t>(n_expert, std::max<int32_t>(1, n_exp_used - 2));
+    }
+
+    void set_lookahead(int32_t il, ggml_tensor * la_scores, int32_t n_expert_la) {
+        if (il < 0 || (size_t) il >= layers.size()) return;
+        layers[il].la_scores = la_scores;
+        layers[il].la_n_expert = n_expert_la;
+    }
+
+    void clear_lookahead() {
+        for (layer & l : layers) {
+            l.la_scores = nullptr;
+            l.la_n_expert = 0;
+        }
     }
 
     ggml_tensor * get_experts(const ggml_tensor * t) const {
@@ -772,12 +2185,17 @@ struct llama_moe_cache::impl {
         if (l.group < 0 || (size_t) l.group >= groups.size() || b.part < 0 ||
                 (size_t) b.part >= l.experts.size() || weight_of(l.experts[b.part]) != weight_of(src)) return 0;
         const group & g = groups[l.group];
+        if (g.nvme_backed) return 0;
         if (g.device < 0 || (size_t) g.device >= devices.size() || (size_t) b.part >= g.banks.size()) return 0;
         const device & d = devices[g.device];
         if (backend != d.backend || d.model_device < 0 ||
                 d.buft != ggml_backend_cuda_buffer_type(d.model_device) ||
                 ggml_backend_get_default_buffer_type(backend) != d.buft ||
                 ggml_backend_buffer_get_type(dst->buffer) != d.buft) return 0;
+        if (devices[g.device].copy_stream_pending) {
+            ggml_backend_cuda_copy_stream_sync_to_compute(backend);
+            devices[g.device].copy_stream_pending = false;
+        }
         ggml_tensor * bank = g.banks[b.part];
         if (!bank || !bank->buffer || ggml_backend_buffer_get_type(bank->buffer) != d.buft ||
                 !ggml_backend_buffer_is_host(src->buffer) ||
@@ -961,7 +2379,7 @@ struct llama_moe_cache::impl {
         const int32_t il = it->second;
         layer & l = layers[il];
         group & g = groups[l.group];
-        const device & d = devices[g.device];
+        device & d = devices[g.device];
         GGML_ASSERT(backend == d.backend);
         const ggml_tensor * lookup = nullptr;
         const ggml_tensor * repeated_map = nullptr;
@@ -973,13 +2391,27 @@ struct llama_moe_cache::impl {
         }
         GGML_ASSERT(lookup && "MoE cache slot map must feed GET_ROWS");
         const ggml_tensor * selected = lookup->src[1];
+        bool graph_has_fused_moe = false;
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             const ggml_tensor * node = ggml_graph_node(graph, i);
             if (node == selected || node == selected->view_src) {
                 GGML_ABORT("MoE experts for layer %d are selected in the same scheduler split as the cache lookup", il);
             }
+            if (node->op == GGML_OP_MOE_FUSED_UP_GATE) {
+                graph_has_fused_moe = true;
+            }
         }
         GGML_ASSERT(ggml_is_contiguous(selected));
+        {
+            const int64_t est_K = n_expert_used > 0 ? (int64_t) n_expert_used : 1;
+            const int64_t est_T = (int64_t) (ggml_nelements(selected) / (size_t) est_K);
+            if (est_T > max_batch && prefill_stream_eligible(il, est_T)) {
+                return copy_prefill_stream(backend, il, src, dst, selected, est_T, est_K);
+            }
+            if (stream_pass_active) {
+                finalize_stream_pass(backend);
+            }
+        }
         int64_t n_tokens = 1;
         int64_t selected_per_token = 0;
         if (g.cache.policy == llama_moe_cache_policy_detail::kind::classlru &&
@@ -989,39 +2421,2184 @@ struct llama_moe_cache::impl {
         }
         ids.resize(ggml_nelements(selected));
         ggml_backend_tensor_get_async(backend, selected, ids.data(), 0, ggml_nbytes(selected));
+        const int64_t K = n_expert_used > 0 ? (int64_t) n_expert_used : selected_per_token;
+        const int64_t T = K > 0 ? (int64_t) (ids.size() / (size_t) K) : 1;
+        // grab next-layer lookahead scores on this same GPU->CPU sync.
+        // don't clear l.la_scores here — cgraph gets reused across decode steps (clear_lookahead() runs on rebuild).
+        bool have_la = false;
+        int32_t la_ne = 0;
+        ggml_tensor * cur_la_scores = l.la_scores;
+        const bool la_has_buf = cur_la_scores && (cur_la_scores->buffer || (cur_la_scores->view_src && cur_la_scores->view_src->buffer));
+        if (lookahead_graph_active() && la_has_buf && T >= 1 && T <= 16 &&
+                cur_la_scores->type == GGML_TYPE_F32 && ggml_is_contiguous(cur_la_scores) &&
+                cur_la_scores->data && l.la_n_expert > 0 && cur_la_scores->ne[0] == l.la_n_expert) {
+            const size_t n_la = (size_t) ggml_nelements(cur_la_scores);
+            if (n_la > 0 && n_la % (size_t) l.la_n_expert == 0) {
+                la_scores_buf.resize(n_la);
+                ggml_backend_tensor_get_async(backend, cur_la_scores, la_scores_buf.data(), 0, ggml_nbytes(cur_la_scores));
+                la_ne = l.la_n_expert;
+                have_la = true;
+            }
+        }
+        const int64_t t_cb_enter = ggml_time_us();
         ggml_backend_synchronize(backend);
+        // rough live compute-window estimate (subtract calibrated DMA time from inter-layer gap)
+        const int64_t t_after_sync = ggml_time_us();
+        static const bool jt_prof = []() { const char * e = std::getenv("JT_PROF"); return e && *e && std::atoi(e) != 0; }();
+        const bool prof_is_dec = jt_prof && T >= 1 && T <= 16;
+        if (prof_is_dec) {
+            ++prof_dec_calls;
+            prof_dec_sync_us += (uint64_t) std::max<int64_t>(0, t_after_sync - t_cb_enter);
+            if (il == 0) ++prof_dec_rounds;
+            if (prof_prev_exit_us > 0 && il == prof_prev_il + 1) {
+                prof_dec_inter_layer_us += (uint64_t) std::max<int64_t>(0, t_cb_enter - prof_prev_exit_us);
+            }
+        }
+        if (T >= 1 && T <= 16 && prev_copy_il == il - 1 && prev_copy_T == T && prev_copy_exit_us > 0) {
+            const double dt_us = (double) (t_after_sync - prev_copy_exit_us);
+            if (dt_us > 10.0 && dt_us < 100000.0) {
+                const double cur_est = ewma_t_compute_us[T] > 0.0 ? ewma_t_compute_us[T] : dt_us;
+                const double pf_spill = (prev_prev_prefetched > 0 && prev_prev_expert_dma_us > 0.0)
+                        ? std::max(0.0, (double) prev_prev_prefetched * prev_prev_expert_dma_us - cur_est)
+                        : 0.0;
+                const double dma_wait = (double) prev_copy_ondemand * prev_copy_expert_dma_us + pf_spill;
+                if (ewma_t_compute_samples[T] < 8 || dma_wait < 0.92 * dt_us) {
+                    const double raw_comp = std::clamp(dt_us - dma_wait, 40.0, 20000.0);
+                    const double alpha = ewma_t_compute_samples[T] < 16 ? 0.25 : 0.05;
+                    ewma_t_compute_us[T] = (ewma_t_compute_samples[T] == 0)
+                            ? raw_comp
+                            : ((1.0 - alpha) * ewma_t_compute_us[T] + alpha * raw_comp);
+                    ++ewma_t_compute_samples[T];
+                }
+            }
+        }
         size_t n_hit = 0;
         size_t n_eviction = 0;
-        if (!g.cache.plan(l.owner, ids.data(), ids.size(), n_tokens, fills, n_hit, n_eviction, l.owner == il)) {
-            GGML_ABORT("MoE cache slot count is smaller than the routed expert set");
+        bool use_spec_upload_map = false;
+        if (xray_enabled && K > 0 && (size_t) (T * K) == ids.size() && T <= 8) {
+            const int32_t * cur_slots = g.cache.slot_map[l.owner];
+            const int32_t ne_x = g.cache.n_expert;
+            for (int64_t t = 0; t < T; ++t) {
+                for (int64_t k = 0; k < K && (size_t) k < xray_rank_hits.size(); ++k) {
+                    const int32_t e = ids[(size_t) (t * K + k)];
+                    if (e < 0 || e >= ne_x) continue;
+                    if (cur_slots[e] >= 0) {
+                        ++xray_rank_hits[(size_t) k];
+                        ++xray_layer_hits[(size_t) il];
+                    } else {
+                        ++xray_rank_misses[(size_t) k];
+                        ++xray_layer_misses[(size_t) il];
+                    }
+                }
+            }
+        }
+        // resolve effective spec verify gating (only on T>1 spec verify; T=1 stays lossless unless rank-gating is set)
+        int32_t eff_spec_max_misses = spec_cache_max_misses;
+        int32_t eff_spec_admit_max_rank = spec_admit_max_rank;
+        bool    eff_spec_rank_priority = spec_rank_priority;
+        if (jt_auto && !spec_manual_override && spec_verify_active && T > 1) {
+            // only drop all draft misses (cm=0) when cache hit rate is genuinely high (>=88%);
+            // otherwise keep top-rank misses protected (sar=1) so syntax/reasoning doesn't degrade
+            const size_t spec_warm = std::max<size_t>(48, (size_t) (6 * std::max(1, total_cached_layers)));
+            if (auto_decode_layers >= spec_warm) {
+                if (auto_spec_cm0 && ewma_hr < 0.85) {
+                    auto_spec_cm0 = false;
+                } else if (!auto_spec_cm0 && ewma_hr >= 0.88) {
+                    auto_spec_cm0 = true;
+                }
+            }
+            if (auto_spec_cm0) {
+                eff_spec_max_misses = 0;
+                eff_spec_admit_max_rank = -1;
+                eff_spec_rank_priority = false;
+                ++auto_spec_cm0_calls;
+            } else {
+                eff_spec_max_misses = -1;
+                eff_spec_admit_max_rank = 1;
+                eff_spec_rank_priority = true;
+                ++auto_spec_sar1_calls;
+            }
+        }
+        // optional per-layer rank-gating schedule (e.g. "0-3:10,4-27:2,28-44:6,45-59:10") and spec protect floor
+        static const auto depth_rd_table = []() {
+            std::vector<int32_t> tbl(256, -1);
+            const char * env = std::getenv("JT_DEPTH_RD_SCHEDULE");
+            if (!env || !*env) return tbl;
+            const char * p = env;
+            while (*p) {
+                while (*p == ',' || *p == ' ' || *p == ';') ++p;
+                if (!*p) break;
+                char * e1 = nullptr;
+                long a = std::strtol(p, &e1, 10);
+                if (e1 == p) break;
+                long b = a;
+                if (*e1 == '-') {
+                    char * e2 = nullptr;
+                    b = std::strtol(e1 + 1, &e2, 10);
+                    e1 = e2;
+                }
+                if (*e1 != ':') break;
+                char * e3 = nullptr;
+                long kv = std::strtol(e1 + 1, &e3, 10);
+                p = e3;
+                for (long l = std::max<long>(0, a); l <= std::min<long>(255, b); ++l) {
+                    tbl[(size_t) l] = (int32_t) kv;
+                }
+            }
+            return tbl;
+        }();
+        static const int32_t spec_protect_min_layer = []() {
+            const char * e = std::getenv("JT_SPEC_PROTECT_MIN_LAYER");
+            return (e && *e) ? std::atoi(e) : 0;
+        }();
+        static const bool depth_rd_drop_ram = []() {
+            const char * e = std::getenv("JT_DEPTH_RD_DROP_RAM");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        static const bool nvme_nonblocking = []() {
+            const char * e = std::getenv("JT_NVME_NONBLOCKING");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        static const int32_t nvme_bg_warm_max_rank = []() {
+            const char * e = std::getenv("JT_NVME_BG_WARM_MAX_RANK");
+            return (e && *e) ? std::atoi(e) : 0;
+        }();
+        static const int32_t nvme_bg_warm_budget = []() {
+            const char * e = std::getenv("JT_NVME_BG_WARM_BUDGET");
+            return (e && *e) ? std::atoi(e) : 2;
+        }();
+        static const float ram_pf_tau_override = []() {
+            const char * e = std::getenv("JT_RAM_PF_TAU");
+            return (e && *e) ? std::strtof(e, nullptr) : -1.0f;
+        }();
+        // reap finished bg NVMe reads first so non-blocking path sees freshly landed RAM experts right away
+        if (g.nvme_backed && nvme_nonblocking && nvme_ring.inflight() > 0) {
+            size_t dummy_u = 0, dummy_b = 0;
+            nvme_reap_completions(false, nullptr, false, -1, dummy_u, dummy_b);
+        }
+        const int32_t layer_depth_k = (il >= 0 && il < 256) ? depth_rd_table[(size_t) il] : -1;
+        const int32_t eff_nvme_rd_k = (layer_depth_k >= 0) ? layer_depth_k : nvme_rd_admit_max_rank;
+        const bool is_edge_layer = (layer_depth_k < 0) && (cache_protect_edge_layers > 0 && first_cached_layer >= 0 &&
+                (il < first_cached_layer + cache_protect_edge_layers ||
+                 il > last_cached_layer  - cache_protect_edge_layers));
+        const bool rd_rank_gate_active = ((cache_admit_max_rank > 0 && cache_admit_max_rank < K && !is_edge_layer) ||
+                (depth_rd_drop_ram && layer_depth_k >= 0 && layer_depth_k < K)) &&
+                T >= 1 && (T <= 8 || (spec_verify_active && T <= 16));
+        const bool nvme_rd_gate_active = (g.nvme_backed && eff_nvme_rd_k >= 0 &&
+                eff_nvme_rd_k < K && !is_edge_layer && T >= 1 && (T <= 8 || (spec_verify_active && T <= 16)));
+        const bool spec_gate_active = (spec_verify_active && (eff_spec_max_misses >= 0 || eff_spec_admit_max_rank >= 0) &&
+                T > 1);
+        if (spec_gate_active && il < spec_protect_min_layer) {
+            eff_spec_max_misses = 0;
+            eff_spec_admit_max_rank = 0;
+        }
+        size_t layer_spec_gated = 0;
+        size_t layer_rd_gated = 0;
+        std::vector<int32_t> bg_warm_cands;
+        if ((rd_rank_gate_active || nvme_rd_gate_active || spec_gate_active) && g.zero_slots > 0 &&
+                K > 0 && (size_t)(T * K) == ids.size()) {
+            // combined spec-miss + rank-gating + per-layer SSD-miss gating pass
+            if (spec_gate_active) ++spec_verify_calls;
+            const int32_t * slots = g.cache.slot_map[l.owner];
+            const int32_t * ram_slots = g.nvme_backed ? g.ram_cache.slot_map[l.owner] : nullptr;
+            const bool layer_ram_pinned = g.nvme_backed && g.ram_pin_base[(size_t) l.owner] >= 0;
+            const int32_t ne = g.cache.n_expert;
+            const int64_t K_admit = rd_rank_gate_active
+                    ? (int64_t) (depth_rd_drop_ram && layer_depth_k >= 0 ? layer_depth_k : cache_admit_max_rank)
+                    : (nvme_rd_gate_active ? (int64_t) eff_nvme_rd_k : K);
+            // 1 = pinned (hit or admitted), 2 = gated out
+            std::vector<uint8_t> state_e((size_t) ne, 0);
+            std::vector<int32_t> best_rank_spec((size_t) ne, (int32_t) K);
+            std::vector<int32_t> freq_spec((size_t) ne, 0);
+            std::vector<int32_t> first_ord_spec((size_t) ne, INT32_MAX);
+            std::vector<int32_t> tail_gated_e;
+            std::vector<int32_t> spec_cand_e;
+
+            // pass 1: pin mandatory high-rank experts, VRAM hits, and pinned-RAM hits
+            const int64_t t_base_end = spec_gate_active ? 1 : T;
+            for (int64_t t = 0; t < t_base_end; ++t) {
+                for (int64_t k = 0; k < K; ++k) {
+                    const int32_t e = ids[(size_t) (t * K + k)];
+                    if (e < 0 || e >= ne) continue;
+                    if (k < K_admit) {
+                        state_e[(size_t) e] = 1;
+                    } else if (slots[e] >= 0) {
+                        state_e[(size_t) e] = 1;
+                        ++rd_tail_hits_preserved;
+                    } else if (nvme_rd_gate_active && !rd_rank_gate_active && (layer_ram_pinned || (ram_slots && ram_slots[e] >= 0 &&
+                            (!nvme_nonblocking || g.ram_slot_inflight[(size_t) ram_slots[e]] == 0)))) {
+                        state_e[(size_t) e] = 1;
+                        ++nvme_rd_ram_hits_preserved;
+                    }
+                }
+            }
+            if (spec_gate_active) {
+                const int32_t spec_ram_max_rank = (g.nvme_backed && (layer_ram_pinned || ram_slots != nullptr)) ? ((il < spec_protect_min_layer) ? 0 : []() {
+                    if (const char * e = std::getenv("JT_SPEC_RAM_MAX_RANK"); e && *e) return std::atoi(e);
+                    if (const char * e = std::getenv("JT_SPEC_KEEP_RAM_HITS"); e && *e) return std::atoi(e) != 0 ? 100 : 0;
+                    return 3;
+                }()) : 0;
+                for (int64_t t = 1; t < T; ++t) {
+                    for (int64_t k = 0; k < K; ++k) {
+                        const int32_t e = ids[(size_t) (t * K + k)];
+                        if (e < 0 || e >= ne) continue;
+                        if (slots[e] >= 0) {
+                            state_e[(size_t) e] = 1;
+                        } else if (k < spec_ram_max_rank && (layer_ram_pinned || (ram_slots[e] >= 0 &&
+                                (!nvme_nonblocking || g.ram_slot_inflight[(size_t) ram_slots[e]] == 0)))) {
+                            state_e[(size_t) e] = 1;
+                            ++nvme_rd_ram_hits_preserved;
+                        }
+                    }
+                }
+            }
+            for (int64_t t = 0; t < t_base_end; ++t) {
+                for (int64_t k = K_admit; k < K; ++k) {
+                    const int32_t e = ids[(size_t) (t * K + k)];
+                    if (e < 0 || e >= ne || state_e[(size_t) e] != 0) continue;
+                    state_e[(size_t) e] = 2;
+                    tail_gated_e.push_back(e);
+                    if (!layer_ram_pinned && nvme_bg_warm_max_rank > 0 && k < nvme_bg_warm_max_rank && ram_slots && ram_slots[e] < 0) {
+                        bg_warm_cands.push_back(e);
+                    }
+                }
+            }
+            if (spec_gate_active) {
+                int32_t ord = 0;
+                for (int64_t t = 1; t < T; ++t) {
+                    for (int64_t k = 0; k < K; ++k) {
+                        const int32_t e = ids[(size_t) (t * K + k)];
+                        if (e < 0 || e >= ne || state_e[(size_t) e] == 1) continue;
+                        if (state_e[(size_t) e] == 0 || first_ord_spec[(size_t) e] == INT32_MAX) {
+                            state_e[(size_t) e] = 2;
+                            spec_cand_e.push_back(e);
+                            first_ord_spec[(size_t) e] = ord++;
+                        }
+                        if ((int32_t) k < best_rank_spec[(size_t) e]) best_rank_spec[(size_t) e] = (int32_t) k;
+                        ++freq_spec[(size_t) e];
+                    }
+                }
+                if (eff_spec_rank_priority && spec_cand_e.size() > 1) {
+                    std::sort(spec_cand_e.begin(), spec_cand_e.end(), [&](int32_t a, int32_t b) {
+                        if (best_rank_spec[(size_t) a] != best_rank_spec[(size_t) b]) {
+                            return best_rank_spec[(size_t) a] < best_rank_spec[(size_t) b];
+                        }
+                        if (freq_spec[(size_t) a] != freq_spec[(size_t) b]) {
+                            return freq_spec[(size_t) a] > freq_spec[(size_t) b];
+                        }
+                        return first_ord_spec[(size_t) a] < first_ord_spec[(size_t) b];
+                    });
+                }
+            }
+
+            // on fused CUDA MMVQ (T<=16, no bias, quantized), map gated experts to -1 so kernels early-exit
+            // instead of multiplying zeroed weight banks
+            const bool use_zero_skip = zero_skip_enabled && l.zero_skip_safe && graph_has_fused_moe &&
+                    T >= 1 && T <= 16
+#ifdef GGML_USE_CUDA
+                    && ggml_backend_is_cuda(backend)
+#else
+                    && false
+#endif
+                    ;
+            std::vector<std::pair<int32_t, int32_t>> gated_zero; // (expert, slot_or_-1)
+            std::vector<uint64_t> tok_zero((size_t) T, 0);
+            auto try_assign_zero = [&](int32_t e, bool is_spec_miss) {
+                if (use_zero_skip) {
+                    gated_zero.push_back({ e, -1 });
+                    ++zero_skip_assigned;
+                    if (is_spec_miss) {
+                        ++spec_gated_misses;
+                        ++layer_spec_gated;
+                    } else {
+                        ++rd_tail_gated_misses;
+                        ++layer_rd_gated;
+                        if (nvme_rd_gate_active && !rd_rank_gate_active) ++nvme_rd_ssd_misses_gated;
+                    }
+                    return;
+                }
+                uint64_t used = 0;
+                bool dup_in_tok = false;
+                for (int64_t t = 0; t < T && !dup_in_tok; ++t) {
+                    int cnt = 0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        if (ids[(size_t) (t * K + k)] == e) ++cnt;
+                    }
+                    if (cnt > 1) dup_in_tok = true;
+                    else if (cnt == 1) used |= tok_zero[(size_t) t];
+                }
+                int32_t z = 0;
+                while (z < g.zero_slots && (used & (UINT64_C(1) << z))) ++z;
+                if (dup_in_tok || z >= g.zero_slots) {
+                    state_e[(size_t) e] = 1;
+                    if (is_spec_miss) ++spec_kept_misses;
+                } else {
+                    for (int64_t t = 0; t < T; ++t) {
+                        for (int64_t k = 0; k < K; ++k) {
+                            if (ids[(size_t) (t * K + k)] == e) tok_zero[(size_t) t] |= (UINT64_C(1) << z);
+                        }
+                    }
+                    gated_zero.push_back({ e, g.n_slots + z });
+                    if (is_spec_miss) {
+                        ++spec_gated_misses;
+                        ++layer_spec_gated;
+                    } else {
+                        ++rd_tail_gated_misses;
+                        ++layer_rd_gated;
+                        if (nvme_rd_gate_active && !rd_rank_gate_active) ++nvme_rd_ssd_misses_gated;
+                    }
+                }
+            };
+
+            for (int32_t e : tail_gated_e) {
+                // base tail misses stay gated unless spec admits them below
+                if (!spec_gate_active || best_rank_spec[(size_t) e] >= (int32_t) K) {
+                    try_assign_zero(e, false);
+                }
+            }
+            if (spec_gate_active) {
+                int32_t admitted = 0;
+                const int32_t max_m = eff_spec_max_misses >= 0 ? eff_spec_max_misses : INT32_MAX;
+                for (int32_t e : spec_cand_e) {
+                    const bool rank_ok = (eff_spec_admit_max_rank < 0) || (best_rank_spec[(size_t) e] < eff_spec_admit_max_rank);
+                    if (rank_ok && admitted < max_m) {
+                        state_e[(size_t) e] = 1;
+                        ++admitted;
+                        ++spec_kept_misses;
+                        continue;
+                    }
+                    try_assign_zero(e, true);
+                }
+                // catch any tail_gated_e that didn't go through spec_cand_e above
+                for (int32_t e : tail_gated_e) {
+                    if (best_rank_spec[(size_t) e] < (int32_t) K && state_e[(size_t) e] == 2) {
+                        // check not already in gated_zero
+                        bool found = false;
+                        for (const auto & gz : gated_zero) if (gz.first == e) { found = true; break; }
+                        if (!found) try_assign_zero(e, false);
+                    }
+                }
+            }
+            int32_t anchor = -1;
+            for (size_t i = 0; i < ids.size(); ++i) {
+                const int32_t e = ids[i];
+                if (e >= 0 && e < ne && state_e[(size_t) e] != 2) { anchor = e; break; }
+            }
+            if (anchor >= 0) {
+                spec_filtered_ids.resize(ids.size());
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    const int32_t e = ids[i];
+                    spec_filtered_ids[i] = (e >= 0 && e < ne && state_e[(size_t) e] == 2) ? anchor : e;
+                }
+                if (!g.cache.plan(l.owner, spec_filtered_ids.data(), spec_filtered_ids.size(), T, fills, n_hit, n_eviction, l.owner == il)) {
+                    GGML_ABORT("MoE cache slot count is smaller than the routed expert set");
+                }
+            } else {
+                fills.clear();
+                n_hit = 0;
+                n_eviction = 0;
+            }
+            if (!gated_zero.empty()) {
+                spec_upload_map.assign(g.cache.slot_map[l.owner], g.cache.slot_map[l.owner] + ne);
+                for (const auto & gz : gated_zero) {
+                    spec_upload_map[(size_t) gz.first] = gz.second;
+                }
+                use_spec_upload_map = true;
+            }
+        } else {
+            if (!g.cache.plan(l.owner, ids.data(), ids.size(), n_tokens, fills, n_hit, n_eviction, l.owner == il)) {
+                GGML_ABORT("MoE cache slot count is smaller than the routed expert set");
+            }
         }
         if (periodic_track_cpu && n_tokens == 1) {
             l.periodic_generation = periodic_graph_generation;
             l.periodic_selected = g.cache.uniq;
         }
+        // check hit/waste on prefetches launched by layer il-1
+        size_t pf_hits = 0;
+        size_t pf_wasted_now = 0;
+        if (la_pending_layer == il && !la_pending_experts.empty()) {
+            for (int32_t pe : la_pending_experts) {
+                if (pe >= 0 && pe < g.cache.n_expert && g.cache.seen[pe] == g.cache.seen_gen) {
+                    ++pf_hits;
+                    ++la_prefetch_hits;
+                } else {
+                    ++pf_wasted_now;
+                    ++la_prefetch_wasted;
+                }
+            }
+            const size_t pf_tot_now = pf_hits + pf_wasted_now;
+            if (pf_tot_now > 0) {
+                const double p_now = (double) pf_hits / (double) pf_tot_now;
+                ewma_la_prec = 0.95 * ewma_la_prec + 0.05 * p_now;
+            }
+            la_pending_experts.clear();
+            la_pending_layer = -1;
+        } else if (la_pending_layer >= 0 && la_pending_layer != il) {
+            la_pending_experts.clear();
+            la_pending_layer = -1;
+        }
+#ifdef GGML_USE_CUDA
+        const bool use_copy_stream = (lookahead_graph_active() || g.nvme_backed) && ggml_backend_is_cuda(backend);
+#else
+        const bool use_copy_stream = false;
+#endif
         size_t bytes = 0;
-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-            const ggml_tensor * w = l.experts[ip];
-            ggml_tensor * bank = g.banks[ip];
-            const size_t expert_size = w->nb[2];
-            for (size_t i = 0; i < fills.size();) {
-                size_t n = 1;
-                while (i+n < fills.size() && fills[i+n].expert == fills[i].expert + (int32_t)n &&
-                        fills[i+n].slot == fills[i].slot + (int32_t)n) ++n;
-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size,
-                        fills[i].slot*expert_size, n*expert_size);
-                bytes += n*expert_size;
-                i += n;
+        if (g.nvme_backed) {
+            ++nvme_layer_gen;
+            // reap completed bg NVMe reads before checking Tier-2 RAM
+            size_t dummy_u = 0, dummy_b = 0;
+            if (nvme_ring.inflight() > 0) {
+                nvme_reap_completions(false, nullptr, false, -1, dummy_u, dummy_b);
+            }
+            const int32_t active_ig = l.group;
+            struct pending_nvme_fill { int32_t expert; int32_t vram_slot; int32_t ram_slot; };
+            std::vector<pending_nvme_fill> cold_list;
+            cold_list.reserve(fills.size());
+            size_t remaining_nvme = 0;
+            size_t ram_ev = 0;
+
+            auto is_ram_protected = [&](int32_t s, int32_t key) {
+                if (g.ram_slot_inflight[(size_t) s] > 0) return true;
+                if (g.ram_slot_h2d_gen[(size_t) s] == nvme_layer_gen) return true;
+                if (g.ram_slot_pending_vram[(size_t) s] >= 0) return true;
+                if (key >= 0 && g.ram_cache.key_layer(key) == l.owner &&
+                        g.cache.seen[(size_t) g.ram_cache.key_expert(key)] == g.cache.seen_gen) {
+                    return true;
+                }
+                return false;
+            };
+
+            const int32_t pin_base = g.ram_pin_base[(size_t) l.owner];
+            size_t uploaded_exps = 0;
+            for (const auto & f : fills) {
+                const int32_t e = f.expert;
+                const int32_t vs = f.slot;
+                if (pin_base >= 0) {
+                    // O(1) lookup in statically pinned RAM partition
+                    const int32_t rs = pin_base + e;
+                    ++nvme_t2_pin_hits;
+                    ++nvme_t2_ram_hits;
+                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                        ggml_tensor * bank = g.banks[ip];
+                        const size_t expert_size = bank->nb[2];
+                        const uint8_t * src_ptr = nvme_ram_expert_ptr(g, rs, ip);
+#ifdef GGML_USE_CUDA
+                        if (use_copy_stream) {
+                            ggml_backend_cuda_set_tensor_async_copy(backend, bank, src_ptr,
+                                    (size_t) vs * expert_size, expert_size);
+                        } else
+#endif
+                        {
+                            ggml_backend_tensor_set_async(backend, bank, src_ptr,
+                                    (size_t) vs * expert_size, expert_size);
+                        }
+                        bytes += expert_size;
+                    }
+                    continue;
+                }
+                bool was_hit = false;
+                int32_t rs = g.ram_cache.admit_slot_protected(l.owner, e, n_tokens, false, false,
+                        is_ram_protected, was_hit, ram_ev);
+                if (rs < 0) {
+                    // everything temporarily in-flight; drain completions with active_ig so pending_vram slots upload cleanly
+                    while (nvme_ring.inflight() > 0) {
+                        nvme_reap_completions(true, backend, use_copy_stream, active_ig, uploaded_exps, bytes);
+                        rs = g.ram_cache.admit_slot_protected(l.owner, e, n_tokens, false, false,
+                                is_ram_protected, was_hit, ram_ev);
+                        if (rs >= 0) break;
+                    }
+                    GGML_ASSERT(rs >= 0 && "jt_nvme: Tier-2 RAM cache exhausted");
+                }
+                if (was_hit) {
+                    if (g.ram_slot_is_pf[(size_t) rs]) {
+                        ++nvme_pf_hits;
+                        g.ram_slot_is_pf[(size_t) rs] = 0;
+                    } else {
+                        ++nvme_t2_ram_hits;
+                    }
+                    g.ram_slot_h2d_gen[(size_t) rs] = nvme_layer_gen;
+                    if (g.ram_slot_inflight[(size_t) rs] == 0) {
+                        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                            ggml_tensor * bank = g.banks[ip];
+                            const size_t expert_size = bank->nb[2];
+                            const uint8_t * src_ptr = nvme_ram_expert_ptr(g, rs, ip);
+#ifdef GGML_USE_CUDA
+                            if (use_copy_stream) {
+                                ggml_backend_cuda_set_tensor_async_copy(backend, bank, src_ptr,
+                                        (size_t) vs * expert_size, expert_size);
+                            } else
+#endif
+                            {
+                                ggml_backend_tensor_set_async(backend, bank, src_ptr,
+                                        (size_t) vs * expert_size, expert_size);
+                            }
+                            bytes += expert_size;
+                        }
+                    } else {
+                        g.ram_slot_pending_vram[(size_t) rs] = vs;
+                        ++remaining_nvme;
+                    }
+                } else {
+                    if (ram_ev > 0 && g.ram_slot_is_pf[(size_t) rs]) {
+                        ++nvme_pf_wasted;
+                        g.ram_slot_is_pf[(size_t) rs] = 0;
+                    }
+                    ++nvme_t3_ssd_fills;
+                    g.ram_slot_h2d_gen[(size_t) rs] = nvme_layer_gen;
+                    g.ram_slot_pending_vram[(size_t) rs] = vs;
+                    cold_list.push_back({ e, vs, rs });
+                    ++remaining_nvme;
+                }
+            }
+
+            if (remaining_nvme > 0) {
+                const int64_t t_nvme0 = ggml_time_us();
+                const size_t n_cold = cold_list.size();
+                size_t cold_idx = 0;
+                // keep QD <= 24 parts (~8 experts) so we saturate O_DIRECT without overflowing the ring on T=32 prefill
+                const size_t max_inflight_sqes = 24;
+                if (nvme_debug) {
+                    std::fprintf(stderr, "[nvme_dbg] L%d T=%lld fills=%zu cold=%zu rem=%zu upl=%zu infl=%zu\n",
+                            il, (long long) T, fills.size(), n_cold, remaining_nvme, uploaded_exps, nvme_ring.inflight());
+                }
+                while (uploaded_exps < remaining_nvme) {
+                    bool queued_any = false;
+                    while (cold_idx < n_cold && (nvme_ring.inflight() < max_inflight_sqes || (!queued_any && nvme_ring.inflight() == 0))) {
+                        const auto & cf = cold_list[cold_idx++];
+                        nvme_enqueue_expert(active_ig, g, l, cf.expert, cf.ram_slot, false);
+                        queued_any = true;
+                        if (nvme_ring.inflight() >= max_inflight_sqes) break;
+                    }
+                    if (queued_any) {
+                        nvme_ring.submit(0);
+                    }
+                    if (nvme_ring.inflight() == 0 && uploaded_exps < remaining_nvme) {
+                        GGML_ABORT("jt_nvme: deadlock guard L%d upl=%zu rem=%zu cold=%zu/%zu",
+                                il, uploaded_exps, remaining_nvme, cold_idx, n_cold);
+                    }
+                    nvme_reap_completions(true, backend, use_copy_stream, active_ig, uploaded_exps, bytes);
+                }
+                const int64_t dt_nvme = std::max<int64_t>(0, ggml_time_us() - t_nvme0);
+                nvme_wait_us_total += (uint64_t) dt_nvme;
+                if (prof_is_dec) {
+                    prof_dec_nvme_wait_us += (uint64_t) dt_nvme;
+                    if (il >= 45) prof_dec_nvme_wait_late_us += (uint64_t) dt_nvme;
+                    prof_dec_t3_fills += (uint64_t) remaining_nvme;
+                }
+                if (remaining_nvme > 0 && T <= 8 && dt_nvme > 20) {
+                    const double per_e = std::clamp((double) dt_nvme / (double) remaining_nvme, 150.0, 5000.0);
+                    nvme_expert_read_us = 0.90 * nvme_expert_read_us + 0.10 * per_e;
+                }
+            }
+            if (pin_base < 0 && g.ram_cache.policy == llama_moe_cache_policy_detail::kind::classlru && l.owner == il) {
+                g.ram_cache.clock[(size_t) l.owner] += n_tokens;
+            }
+            // fire-and-forget bg warming into Tier-2 RAM for gated base misses (no GPU wait)
+            if (!bg_warm_cands.empty() && nvme_bg_warm_budget > 0 && nvme_ring.inflight() < 48) {
+                int32_t launched_bg = 0;
+                for (int32_t be : bg_warm_cands) {
+                    if (launched_bg >= nvme_bg_warm_budget || nvme_ring.inflight() >= 48) break;
+                    if (g.ram_cache.slot_map[(size_t) l.owner][be] >= 0) continue;
+                    bool was_hit = false;
+                    size_t ev = 0;
+                    const int32_t rs = g.ram_cache.admit_slot_protected(l.owner, be, T, false, true,
+                            is_ram_protected, was_hit, ev);
+                    if (rs < 0 || was_hit) continue;
+                    if (ev > 0 && g.ram_slot_is_pf[(size_t) rs]) {
+                        ++nvme_pf_wasted;
+                        g.ram_slot_is_pf[(size_t) rs] = 0;
+                    }
+                    nvme_enqueue_expert(active_ig, g, l, be, rs, true);
+                    ++launched_bg;
+                    ++nvme_pf_launched;
+                }
+                if (launched_bg > 0) {
+                    nvme_ring.submit(0);
+                }
+            }
+        } else {
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                ggml_tensor * bank = g.banks[ip];
+                const size_t expert_size = w->nb[2];
+                for (size_t i = 0; i < fills.size();) {
+                    size_t n = 1;
+                    while (i+n < fills.size() && fills[i+n].expert == fills[i].expert + (int32_t)n &&
+                            fills[i+n].slot == fills[i].slot + (int32_t)n) ++n;
+#ifdef GGML_USE_CUDA
+                    if (use_copy_stream) {
+                        ggml_backend_cuda_set_tensor_async_copy(backend, bank,
+                                (const uint8_t *) w->data + fills[i].expert*expert_size,
+                                fills[i].slot*expert_size, n*expert_size);
+                    } else
+#endif
+                    {
+                        ggml_backend_tensor_set_async(backend, bank,
+                                (const uint8_t *) w->data + fills[i].expert*expert_size,
+                                fills[i].slot*expert_size, n*expert_size);
+                    }
+                    bytes += n*expert_size;
+                    i += n;
+                }
             }
         }
+#ifdef GGML_USE_CUDA
+        if (use_copy_stream && (d.copy_stream_pending || !fills.empty())) {
+            // order stream 0 after copy stream 7 for layer il (before queuing il+1 prefetches below)
+            ggml_backend_cuda_copy_stream_sync_to_compute(backend);
+            d.copy_stream_pending = false;
+        } else if (!use_copy_stream && d.copy_stream_pending && ggml_backend_is_cuda(backend)) {
+            ggml_backend_cuda_copy_stream_sync_to_compute(backend);
+            d.copy_stream_pending = false;
+        }
+#endif
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
-        st.hits += n_hit;
+        const size_t true_hits = n_hit >= pf_hits ? n_hit - pf_hits : 0;
+        st.hits += true_hits;
         st.gpu_fills += fills.size();
         st.evictions += n_eviction;
         st.logical_uploaded_bytes += bytes;
-        // Upload the owner's map into this visit's slot map tensor.
-        ggml_backend_tensor_set_async(backend, dst, g.cache.slot_map[l.owner], 0, ggml_nbytes(src));
+        if (use_copy_stream && T <= 16) la_ondemand_bytes += bytes;
+        if (T >= 1 && (T <= 8 || (spec_verify_active && T <= 16))) {
+            const double m_now = (double) (fills.size() + pf_hits);
+            // compute un-gated hit rate (counting gated cold misses too) so cm=0/sar=1 doesn't fake a high ewma_hr
+            const double true_m_hr = m_now + (double) (layer_spec_gated + layer_rd_gated);
+            const double denom = (double) true_hits + true_m_hr;
+            const double hr_now = denom > 0.0 ? (double) true_hits / denom : 1.0;
+            const double a_fast = auto_decode_layers < 24 ? 0.15 : 0.02;
+            const double a_gate = auto_decode_layers < (size_t) (4 * std::max(1, total_cached_layers)) ? 0.02 : 0.004;
+            ewma_m_layer = (1.0 - a_fast) * ewma_m_layer + a_fast * m_now;
+            ewma_m_gate  = (1.0 - a_gate) * ewma_m_gate  + a_gate * m_now;
+            ewma_hr      = (1.0 - a_gate) * ewma_hr      + a_gate * hr_now;
+        }
+        // upload slot map on stream 0 BEFORE il+1 prefetching evicts non-active entries
+        const int32_t * final_map_i32 = use_spec_upload_map ? spec_upload_map.data() : g.cache.slot_map[l.owner];
+        if (prof_is_dec) {
+            const int32_t ne_p = g.cache.n_expert;
+            uint8_t seen_u[1024] = {0};
+            for (size_t idx = 0; idx < ids.size(); ++idx) {
+                const int32_t e = ids[idx];
+                if (e < 0 || e >= ne_p) continue;
+                ++prof_dec_tk_total;
+                const int32_t sl = final_map_i32[e];
+                if (sl < 0 || sl >= g.n_slots) {
+                    ++prof_dec_tk_zero;
+                } else if (e < 1024 && !seen_u[e]) {
+                    seen_u[e] = 1;
+                    ++prof_dec_unique_active;
+                }
+            }
+            prof_dec_t2_hits += (uint64_t) fills.size();
+        }
+        const void * map_src = (const void *) final_map_i32;
+        ggml_backend_tensor_set_async(backend, dst, map_src, 0, ggml_nbytes(src));
+
+        size_t launched_pf_count = 0;
+#ifdef GGML_USE_CUDA
+        // queue async lookahead prefetches for layer il+1 (top-(K+1) + margin gate)
+        if (use_copy_stream && have_la && T >= 1 && (T <= 8 || (spec_verify_active && T <= 16)) && can_lookahead(il, il + 1)) {
+            const int32_t next_il = il + 1;
+            const layer & nl = layers[next_il];
+            const group & ng = groups[nl.group];
+            const int64_t T_la = (int64_t) (la_scores_buf.size() / (size_t) la_ne);
+            const bool is_edge_next = (cache_protect_edge_layers > 0 && first_cached_layer >= 0 &&
+                    (next_il < first_cached_layer + cache_protect_edge_layers ||
+                     next_il > last_cached_layer  - cache_protect_edge_layers));
+            const bool rd_next = (cache_admit_max_rank > 0 && cache_admit_max_rank < K && !is_edge_next);
+            const bool use_margin = (la_margin_tau >= 0.0f && la_topk_override <= 0);
+            const int32_t k_fixed = lookahead_topk((int32_t) K);
+            const int32_t k_eff = use_margin
+                    ? (rd_next ? std::min<int32_t>((int32_t) K, cache_admit_max_rank) : (int32_t) K)
+                    : ((rd_next && la_topk_override <= 0) ? std::min<int32_t>(k_fixed, cache_admit_max_rank) : k_fixed);
+            const int32_t k_extract = std::min<int32_t>(la_ne, std::min<int32_t>(32, std::max<int32_t>(k_eff, (int32_t) K) + 1));
+            la_score_entry top_buf[32];
+
+            la_cand.clear();
+            la_cand_rank.clear();
+            la_cand_margin.clear();
+            auto push_cand = [&](int32_t id, int32_t r, float margin) {
+                la_cand.push_back(id);
+                la_cand_rank.push_back(r);
+                la_cand_margin.push_back(margin);
+            };
+            auto append_row_candidates = [&](int64_t row_t, int32_t max_r) {
+                if (row_t < 0 || row_t >= T_la || max_r <= 0) return;
+                const float * row_scores = la_scores_buf.data() + (size_t) row_t * (size_t) la_ne;
+                const int32_t cnt = extract_topk_scores(row_scores, la_ne, k_extract, top_buf);
+                const int32_t lim = std::min(cnt, max_r);
+                if (use_margin && cnt > (int32_t) K) {
+                    const float s0 = top_buf[0].score;
+                    const float sK = top_buf[(int32_t) K].score;
+                    const float spread = s0 - sK;
+                    if (!(spread > 1e-6f)) {
+                        la_margin_skipped += (size_t) lim;
+                        return;
+                    }
+                    const float inv_spread = 1.0f / spread;
+                    for (int32_t r = 0; r < lim; ++r) {
+                        const float margin = (top_buf[r].score - sK) * inv_spread;
+                        if (margin >= la_margin_tau) {
+                            push_cand(top_buf[r].id, r, margin);
+                        } else {
+                            la_margin_skipped += (size_t) (lim - r);
+                            break;
+                        }
+                    }
+                } else {
+                    for (int32_t r = 0; r < lim; ++r) {
+                        push_cand(top_buf[r].id, r, 1.0f);
+                    }
+                }
+            };
+
+            append_row_candidates(0, k_eff);
+            if (T_la > 1) {
+                if (spec_verify_active) {
+                    // cm=0 drops draft misses anyway, don't waste PCIe prefetching them
+                    if (eff_spec_max_misses != 0) {
+                        const int32_t k_spec = (eff_spec_admit_max_rank > 0)
+                                ? std::min<int32_t>(k_eff, eff_spec_admit_max_rank)
+                                : k_eff;
+                        la_score_entry spec_rows[16][32];
+                        int32_t spec_cnt[16] = { 0 };
+                        const int64_t t_lim = std::min<int64_t>(T_la, 16);
+                        for (int64_t t = 1; t < t_lim; ++t) {
+                            const float * row_scores = la_scores_buf.data() + (size_t) t * (size_t) la_ne;
+                            spec_cnt[t] = extract_topk_scores(row_scores, la_ne, k_extract, spec_rows[t]);
+                        }
+                        for (int32_t r = 0; r < k_spec; ++r) {
+                            for (int64_t t = 1; t < t_lim; ++t) {
+                                if (r >= spec_cnt[t]) continue;
+                                float margin = 1.0f;
+                                if (use_margin && spec_cnt[t] > (int32_t) K) {
+                                    const float s0 = spec_rows[t][0].score;
+                                    const float sK = spec_rows[t][(int32_t) K].score;
+                                    const float spread = s0 - sK;
+                                    margin = (spread > 1e-6f) ? ((spec_rows[t][r].score - sK) / spread) : 0.0f;
+                                    if (!(spread > 1e-6f) || margin < la_margin_tau) {
+                                        ++la_margin_skipped;
+                                        continue;
+                                    }
+                                }
+                                push_cand(spec_rows[t][r].id, r, margin);
+                            }
+                        }
+                    }
+                } else {
+                    for (int64_t t = 1; t < T_la; ++t) {
+                        append_row_candidates(t, k_eff);
+                    }
+                }
+            }
+            const int32_t p_budget = compute_dynamic_p_budget(ng, T);
+            size_t pf_evictions = 0;
+            if (ng.nvme_backed) {
+                // Dual-tier lookahead:
+                //  - RAM hits -> VRAM via async copy stream
+                //  - cold SSD -> pinned RAM via non-blocking io_uring (stricter margin, skip SSD-gated tail ranks)
+                group & ng_mut = groups[(size_t) nl.group];
+                const int32_t * next_vram_slots = ng_mut.cache.slot_map[(size_t) nl.owner];
+                const int32_t * next_ram_slots  = ng_mut.ram_cache.slot_map[(size_t) nl.owner];
+                const int32_t   next_pin_base   = ng_mut.ram_pin_base[(size_t) nl.owner];
+                const int32_t   next_depth_k    = (next_il >= 0 && next_il < 256) ? depth_rd_table[(size_t) next_il] : -1;
+                const int32_t   eff_nvme_rd_next = (next_depth_k >= 0) ? next_depth_k : nvme_rd_admit_max_rank;
+                const bool      nvme_rd_next    = (eff_nvme_rd_next >= 0 && eff_nvme_rd_next < K && (next_depth_k >= 0 || !is_edge_next));
+                la_cand_ram.clear();
+                la_cand_ssd.clear();
+                for (size_t ci = 0; ci < la_cand.size(); ++ci) {
+                    const int32_t ce = la_cand[ci];
+                    const int32_t cr = la_cand_rank[ci];
+                    const float   cm = la_cand_margin[ci];
+                    if (ce < 0 || ce >= ng_mut.cache.n_expert) continue;
+                    if (next_vram_slots[ce] >= 0) continue; // already in VRAM
+                    const float eff_ram_tau = (ram_pf_tau_override >= 0.0f) ? ram_pf_tau_override : nvme_pf_margin_tau;
+                    if (next_pin_base >= 0) {
+                        if (cm >= eff_ram_tau) {
+                            la_cand_ram.push_back(ce);
+                        }
+                        continue;
+                    }
+                    const int32_t rs = next_ram_slots[ce];
+                    if (rs >= 0) {
+                        if (ng_mut.ram_slot_inflight[(size_t) rs] == 0 && cm >= eff_ram_tau) {
+                            la_cand_ram.push_back(ce);
+                        }
+                    } else {
+                        if (nvme_rd_next && cr >= eff_nvme_rd_next) continue;
+                        if (cm >= nvme_pf_margin_tau) {
+                            la_cand_ssd.push_back(ce);
+                        }
+                    }
+                }
+                if (!la_cand_ram.empty()) {
+                    ng_mut.cache.plan_prefetch(nl.owner, l.owner, la_cand_ram.data(), la_cand_ram.size(),
+                            p_budget, la_fills, pf_evictions);
+                    if (!la_fills.empty()) {
+                        size_t pf_bytes = 0;
+                        for (size_t i = 0; i < la_fills.size(); ++i) {
+                            const int32_t ce = la_fills[i].expert;
+                            const int32_t vs = la_fills[i].slot;
+                            const int32_t rs = (next_pin_base >= 0) ? (next_pin_base + ce) : next_ram_slots[ce];
+                            if (next_pin_base < 0) {
+                                GGML_ASSERT(rs >= 0 && ng_mut.ram_slot_inflight[(size_t) rs] == 0);
+                                ng_mut.ram_slot_h2d_gen[(size_t) rs] = nvme_layer_gen;
+                            }
+                            for (size_t ip = 0; ip < nl.experts.size(); ++ip) {
+                                ggml_tensor * bank = ng_mut.banks[ip];
+                                const size_t expert_size = bank->nb[2];
+                                ggml_backend_cuda_set_tensor_async_copy(backend, bank,
+                                        nvme_ram_expert_ptr(ng_mut, rs, ip),
+                                        (size_t) vs * expert_size, expert_size);
+                                pf_bytes += expert_size;
+                            }
+                        }
+                        d.copy_stream_pending = true;
+                        la_pending_layer = next_il;
+                        la_pending_experts.clear();
+                        la_pending_experts.reserve(la_fills.size());
+                        for (const auto & f : la_fills) la_pending_experts.push_back(f.expert);
+                        launched_pf_count = la_fills.size();
+                        la_prefetched += la_fills.size();
+                        la_prefetch_bytes += pf_bytes;
+                        st.gpu_fills += la_fills.size();
+                        st.evictions += pf_evictions;
+                        st.logical_uploaded_bytes += pf_bytes;
+                    }
+                }
+                const int32_t p_nvme = (nvme_prefetch_max >= 0)
+                        ? nvme_prefetch_max
+                        : std::clamp<int32_t>((int32_t) std::ceil((ewma_t_compute_us[T] > 0.0 ? ewma_t_compute_us[T] : 300.0) /
+                                std::max(150.0, nvme_expert_read_us)), 1, 3);
+                if (p_nvme > 0 && !la_cand_ssd.empty() && nvme_ring.inflight() < 64) {
+                    auto is_ram_pf_protected = [&](int32_t s, int32_t key) {
+                        if (ng_mut.ram_slot_inflight[(size_t) s] > 0) return true;
+                        if (ng_mut.ram_slot_h2d_gen[(size_t) s] == nvme_layer_gen) return true;
+                        if (ng_mut.ram_slot_pending_vram[(size_t) s] >= 0) return true;
+                        if (key >= 0 && ng_mut.ram_cache.key_layer(key) == l.owner &&
+                                g.cache.seen[(size_t) ng_mut.ram_cache.key_expert(key)] == g.cache.seen_gen) {
+                            return true;
+                        }
+                        if (key >= 0 && ng_mut.ram_cache.key_layer(key) == nl.owner) {
+                            const int32_t ke = ng_mut.ram_cache.key_expert(key);
+                            for (int32_t pe : la_cand) if (pe == ke) return true;
+                        }
+                        return false;
+                    };
+                    int32_t launched_nvme = 0;
+                    for (size_t ci = 0; ci < la_cand_ssd.size() && launched_nvme < p_nvme; ++ci) {
+                        const int32_t ce = la_cand_ssd[ci];
+                        if (ng_mut.ram_cache.slot_map[(size_t) nl.owner][ce] >= 0) continue; // dedup
+                        bool was_hit = false;
+                        size_t ev = 0;
+                        const int32_t rs = ng_mut.ram_cache.admit_slot_protected(nl.owner, ce, T, false, true,
+                                is_ram_pf_protected, was_hit, ev);
+                        if (rs < 0 || was_hit) continue;
+                        if (ev > 0 && ng_mut.ram_slot_is_pf[(size_t) rs]) {
+                            ++nvme_pf_wasted;
+                            ng_mut.ram_slot_is_pf[(size_t) rs] = 0;
+                        }
+                        nvme_enqueue_expert(nl.group, ng_mut, nl, ce, rs, true);
+                        ++launched_nvme;
+                        ++nvme_pf_launched;
+                    }
+                    if (launched_nvme > 0) {
+                        nvme_ring.submit(0);
+                    }
+                }
+            } else {
+                g.cache.plan_prefetch(nl.owner, l.owner, la_cand.data(), la_cand.size(),
+                        p_budget, la_fills, pf_evictions);
+                if (!la_fills.empty()) {
+                    size_t pf_bytes = 0;
+                    for (size_t ip = 0; ip < nl.experts.size(); ++ip) {
+                        const ggml_tensor * w = nl.experts[ip];
+                        ggml_tensor * bank = g.banks[ip];
+                        const size_t expert_size = w->nb[2];
+                        for (size_t i = 0; i < la_fills.size(); ++i) {
+                            ggml_backend_cuda_set_tensor_async_copy(backend, bank,
+                                    (const uint8_t *) w->data + (size_t) la_fills[i].expert * expert_size,
+                                    (size_t) la_fills[i].slot * expert_size, expert_size);
+                            pf_bytes += expert_size;
+                        }
+                    }
+                    d.copy_stream_pending = true;
+                    la_pending_layer = next_il;
+                    la_pending_experts.clear();
+                    la_pending_experts.reserve(la_fills.size());
+                    for (const auto & f : la_fills) la_pending_experts.push_back(f.expert);
+                    launched_pf_count = la_fills.size();
+                    la_prefetched += la_fills.size();
+                    la_prefetch_bytes += pf_bytes;
+                    st.gpu_fills += la_fills.size();
+                    st.evictions += pf_evictions;
+                    st.logical_uploaded_bytes += pf_bytes;
+                }
+            }
+        }
+#endif
+        if (T >= 1 && (T <= 8 || (spec_verify_active && T <= 16))) {
+            ++auto_decode_layers;
+            if (la_graph_active) ++auto_la_active_layers;
+            else ++auto_la_skipped_layers;
+            // adaptive lookahead toggle with hysteresis
+            if (jt_auto && !la_manual_prefetch && total_cached_layers > 0) {
+                const size_t warmup_layers = std::max<size_t>(48, (size_t) (3 * total_cached_layers));
+                const size_t eval_stride   = std::max<size_t>(128, (size_t) (12 * total_cached_layers));
+                const size_t cooldown_layers = std::max<size_t>(256, (size_t) (24 * total_cached_layers));
+                const bool at_boundary = (il == last_cached_layer) || (auto_decode_layers == warmup_layers);
+                if (at_boundary && auto_decode_layers >= warmup_layers &&
+                        (auto_last_toggle_layer == 0 || auto_decode_layers - auto_last_toggle_layer >= cooldown_layers)) {
+                    const int32_t p_est = compute_dynamic_p_budget(g, T);
+                    const double t_exp_pcie = primary_expert_dma_us > 1.0 ? primary_expert_dma_us : g.expert_dma_us;
+                    const double t_exp = g.nvme_backed ? std::max(t_exp_pcie, nvme_expert_read_us) : t_exp_pcie;
+                    const double ovh_us = router_overhead_us(T);
+                    const double useful_pf = std::min<double>(ewma_m_gate, (double) p_est) * ewma_la_prec;
+                    const double gain_us = useful_pf * t_exp * 0.80;
+                    bool want_on = la_graph_active;
+                    if (la_graph_active) {
+                        if (gain_us < 0.90 * ovh_us || (la_prefetched >= 64 && ewma_la_prec < 0.45)) {
+                            want_on = false;
+                            auto_on_streak = 0;
+                        }
+                    } else {
+                        // turn on quickly for heavy experts (>=2 MiB); wait for 2 consecutive checks on tiny experts
+                        if (gain_us > 3.50 * ovh_us) {
+                            want_on = true;
+                            auto_on_streak = 0;
+                        } else if (auto_decode_layers >= eval_stride &&
+                                   (auto_decode_layers % eval_stride) < (size_t) total_cached_layers) {
+                            if (gain_us > 1.75 * ovh_us && ewma_hr < 0.88) {
+                                if (++auto_on_streak >= 2) {
+                                    want_on = true;
+                                    auto_on_streak = 0;
+                                }
+                            } else {
+                                auto_on_streak = 0;
+                            }
+                        }
+                    }
+                    if (want_on != la_graph_active) {
+                        la_graph_active = want_on;
+                        auto_last_toggle_layer = auto_decode_layers;
+                        ++auto_la_toggles;
+                        if (auto_debug || la_debug) {
+                            LLAMA_LOG_INFO("llama_moe_cache: jt_auto lookahead -> %s (layer=%zu T=%lld hr=%.1f%% m_gate=%.2f p=%d t_comp=%.0fus t_exp=%.0fus gain=%.1fus ovh=%.1fus prec=%.1f%%)\n",
+                                    la_graph_active ? "ON" : "OFF", auto_decode_layers, (long long) T,
+                                    100.0 * ewma_hr, ewma_m_gate, p_est, ewma_t_compute_us[T], t_exp,
+                                    gain_us, ovh_us, 100.0 * ewma_la_prec);
+                        }
+                    }
+                }
+            }
+            prev_prev_prefetched    = prev_copy_prefetched;
+            prev_prev_expert_dma_us = prev_copy_expert_dma_us;
+            prev_copy_il            = il;
+            prev_copy_T             = T;
+            prev_copy_ondemand      = fills.size();
+            prev_copy_prefetched    = launched_pf_count;
+            prev_copy_expert_dma_us = g.expert_dma_us;
+            prev_copy_exit_us       = ggml_time_us();
+        }
+        if (cache_router_bias_enabled) {
+            update_router_bias(backend, il);
+            if (launched_pf_count > 0 && il + 1 < (int32_t) layers.size()) {
+                update_router_bias(backend, il + 1);
+            }
+        }
+        if (prof_is_dec) {
+            const int64_t t_cb_exit = ggml_time_us();
+            prof_dec_cb_body_us += (uint64_t) std::max<int64_t>(0, t_cb_exit - t_after_sync);
+            prof_prev_exit_us = t_cb_exit;
+            prof_prev_il = il;
+        }
         return true;
+    }
+
+    // Sequential layer-streaming batched prefill (lossless).
+    // Reuses g.banks as alternating double-buffered VRAM banks (no extra weight VRAM), backed by
+    // a 64-slot pinned bounce ring (with optional READ_FIXED + contiguous GGUF slab reads) and
+    // direct copy-stream H2D for pinned/host-RAM layers.
+    void ensure_bounce_ring(group & g) {
+        if (!g.nvme_backed || g.bounce_buffer) return;
+        const size_t n_parts = g.banks.size();
+        g.bounce_part_offs.resize(n_parts);
+        if (g.epack_enabled) {
+            g.bounce_slot_stride = g.epack_slot_stride;
+            for (size_t ip = 0; ip < n_parts; ++ip) {
+                g.bounce_part_offs[ip] = g.epack_part_offs[ip];
+            }
+        } else {
+            size_t off = 0;
+            for (size_t ip = 0; ip < n_parts; ++ip) {
+                g.bounce_part_offs[ip] = off;
+                off += g.ram_part_stride[ip];
+            }
+            g.bounce_slot_stride = off;
+        }
+        if (prefill_gguf_slab_enabled) {
+            const size_t min_slab_stride = (size_t) prefill_slab_mib * 1048576ULL;
+            if (g.bounce_slot_stride < min_slab_stride) {
+                g.bounce_slot_stride = min_slab_stride;
+            }
+        }
+        const size_t alloc_bytes = (size_t) STREAM_BOUNCE_SLOTS * g.bounce_slot_stride + 4096u;
+#ifdef GGML_USE_CUDA
+        ggml_backend_buffer_type_t b_buft = ggml_backend_cuda_host_buffer_type();
+#else
+        ggml_backend_buffer_type_t b_buft = ggml_backend_cpu_buffer_type();
+#endif
+        g.bounce_buffer.reset(ggml_backend_buft_alloc_buffer(b_buft, alloc_bytes));
+        if (!g.bounce_buffer) {
+            throw std::runtime_error("jt_prefill_stream: failed to allocate pinned-RAM bounce ring");
+        }
+        uintptr_t raw = (uintptr_t) ggml_backend_buffer_get_base(g.bounce_buffer.get());
+        g.bounce_base_aligned = (uint8_t *) ((raw + 4095u) & ~uintptr_t(4095));
+        g.bounce_head_pad.assign((size_t) STREAM_BOUNCE_SLOTS * n_parts, 0);
+        LLAMA_LOG_INFO("jt_prefill_stream: allocated %d-slot pinned-RAM bounce ring (%.2f MiB, stride=%.2f MiB)\n",
+                STREAM_BOUNCE_SLOTS, alloc_bytes / 1048576.0, g.bounce_slot_stride / 1048576.0);
+        if (nvme_uring_fixed && !nvme_ring.has_registered_buffers()) {
+            std::vector<std::pair<void *, size_t>> bufs((size_t) STREAM_BOUNCE_SLOTS);
+            for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+                bufs[(size_t) b] = { g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride, g.bounce_slot_stride };
+            }
+            nvme_was_fixed_buf = nvme_ring.register_buffers(bufs);
+            if (stripe_enabled && !stripe_ring.has_registered_buffers()) {
+                stripe_was_fixed_buf = stripe_ring.register_buffers(bufs);
+            }
+        }
+    }
+
+    bool can_use_gguf_slab(const group & g, int32_t il) const {
+        if (!prefill_gguf_slab_enabled || !g.nvme_backed || il < 0 || (size_t) il >= layers.size()) return false;
+        const layer & pl = layers[(size_t) il];
+        if (pl.nvme_locs.empty() || pl.nvme_locs.size() != g.banks.size()) return false;
+        for (size_t ip = 0; ip < pl.nvme_locs.size(); ++ip) {
+            if (pl.nvme_locs[ip].stride != g.banks[ip]->nb[2]) return false;
+        }
+        return true;
+    }
+
+    void build_prefill_slabs(const group & g, int32_t il) {
+        pref_slabs.clear();
+        pref_slabs_d0.clear();
+        pref_slabs_d1.clear();
+        pref_next_slab = 0;
+        pref_next_d0 = 0;
+        pref_next_d1 = 0;
+        pref_slabs_done = 0;
+        const layer & pl = layers[(size_t) il];
+        const int32_t ne = g.cache.n_expert;
+        const uint64_t zfs_rec = 1048576ULL;
+        const uint64_t slab_bytes = (uint64_t) prefill_slab_mib * zfs_rec;
+        for (size_t ip = 0; ip < pl.nvme_locs.size(); ++ip) {
+            const auto & loc = pl.nvme_locs[ip];
+            const uint64_t part_start = (uint64_t) loc.file_offs;
+            const uint64_t expert_size = (uint64_t) loc.stride;
+            const uint64_t part_end = part_start + (uint64_t) ne * expert_size;
+            const uint64_t aligned_part_end = (part_end + 4095ULL) & ~4095ULL;
+            uint64_t off = part_start & ~(zfs_rec - 1ULL);
+            while (off < part_end) {
+                const uint64_t next_off = off + slab_bytes;
+                const uint64_t r_end = std::min(next_off, aligned_part_end);
+                const uint32_t r_len = (uint32_t) (r_end - off);
+                const uint64_t u_beg = std::max(off, part_start);
+                const uint64_t u_end = std::min(r_end, part_end);
+                GGML_ASSERT(u_end > u_beg && r_len <= g.bounce_slot_stride);
+                stream_slab_job j;
+                j.file_idx   = loc.file_idx;
+                j.part_idx   = (uint16_t) ip;
+                j.drive      = 0;
+                j.align_offs = off;
+                j.stripe_offs= 0;
+                j.read_len   = r_len;
+                j.min_valid  = (uint32_t) (u_end - off);
+                j.buf_off    = (uint32_t) (u_beg - off);
+                j.dst_off    = (size_t) (u_beg - part_start);
+                j.copy_len   = (uint32_t) (u_end - u_beg);
+                j.e_first    = (int32_t) ((u_beg - part_start) / expert_size);
+                j.e_last     = (int32_t) ((u_end - 1ULL - part_start) / expert_size);
+                pref_slabs.push_back(j);
+                off = next_off;
+            }
+        }
+        // split disjoint slabs onto the secondary drive if striping is enabled
+        if (stripe_enabled && stripe_ratio > 0.0f &&
+                (size_t) il < stripe_layer_entries.size() && !stripe_layer_entries[(size_t) il].empty()) {
+            const auto & entries = stripe_layer_entries[(size_t) il];
+            const size_t total_n = pref_slabs.size();
+            const size_t target_d1 = std::min<size_t>(total_n,
+                    std::max<size_t>(1, (size_t) std::llround((double) total_n * (double) stripe_ratio)));
+            size_t assigned_d1 = 0;
+            for (size_t idx = total_n; idx-- > 0 && assigned_d1 < target_d1; ) {
+                stream_slab_job & j = pref_slabs[idx];
+                stripe_entry key = {};
+                key.part_idx = j.part_idx;
+                key.src_align_offs = j.align_offs;
+                auto it = std::lower_bound(entries.begin(), entries.end(), key,
+                        [](const stripe_entry & a, const stripe_entry & b) {
+                            if (a.part_idx != b.part_idx) return a.part_idx < b.part_idx;
+                            return a.src_align_offs < b.src_align_offs;
+                        });
+                if (it != entries.end() &&
+                        it->part_idx == j.part_idx &&
+                        it->src_align_offs == j.align_offs &&
+                        it->src_file_idx == j.file_idx &&
+                        it->read_len == j.read_len) {
+                    j.drive = 1;
+                    j.stripe_offs = it->dst_offs;
+                    ++assigned_d1;
+                }
+            }
+        }
+        pref_slabs_d0.reserve(pref_slabs.size());
+        for (size_t i = 0; i < pref_slabs.size(); ++i) {
+            if (pref_slabs[i].drive == 1) {
+                pref_slabs_d1.push_back(i);
+            } else {
+                pref_slabs_d0.push_back(i);
+            }
+        }
+    }
+
+    bool slab_has_active(const stream_slab_job & j) const {
+        if (!pref_active_known) return true;
+        for (int32_t e = j.e_first; e <= j.e_last; ++e) {
+            if (e >= 0 && (size_t) e < pref_active_mask.size() && pref_active_mask[(size_t) e]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void submit_bounce_slab_h2d(ggml_backend * backend, group & g, int32_t b, int32_t bank_idx) {
+#ifdef GGML_USE_CUDA
+        const int32_t si = bounce_slab_idx[b];
+        GGML_ASSERT(si >= 0 && (size_t) si < pref_slabs.size());
+        const stream_slab_job & j = pref_slabs[(size_t) si];
+        ggml_tensor * bank = g.banks[j.part_idx];
+        const size_t bank_base = (size_t) ((bank_idx == 1 && g.stream_double_buf) ? g.cache.n_expert : 0);
+        const uint8_t * src_ptr = g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride + j.buf_off;
+        ggml_backend_cuda_set_tensor_async_copy(backend, bank, src_ptr,
+                bank_base * bank->nb[2] + j.dst_off, j.copy_len);
+        pp_h2d_bytes += j.copy_len;
+        devices[(size_t) g.device].copy_stream_pending = true;
+        bounce_state[b] = 3;
+        ++unrecorded_h2d_count;
+        if (unrecorded_h2d_count >= 8) {
+            flush_bounce_h2d_event(backend);
+        }
+#else
+        GGML_UNUSED(backend); GGML_UNUSED(g); GGML_UNUSED(b); GGML_UNUSED(bank_idx);
+#endif
+    }
+
+    void enqueue_bounce_slab(group & g, int32_t il, size_t si, int32_t b) {
+        const stream_slab_job & j = pref_slabs[si];
+        bounce_state[b] = 1;
+        bounce_layer[b] = il;
+        bounce_expert[b] = -1;
+        bounce_slab_idx[b] = (int32_t) si;
+        bounce_io_rem[b] = 1;
+        uint8_t * dst = g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride;
+        if (j.drive == 1) {
+            const uint64_t ud = STREAM_UD_TAG | STREAM_SLAB_TAG | STREAM_DRIVE1_TAG | ((uint64_t) b << 16);
+            if (!stripe_ring.enqueue_read_fixed(0, j.stripe_offs, dst, j.read_len, (uint16_t) b, ud)) {
+                GGML_ABORT("jt_prefill_stream: stripe slab enqueue_read_fixed failed L%d slab=%zu", il, si);
+            }
+            pp_ssd_bytes_d1 += j.read_len;
+            ++pp_d1_slabs;
+        } else {
+            const uint64_t ud = STREAM_UD_TAG | STREAM_SLAB_TAG | ((uint64_t) b << 16);
+            if (!nvme_ring.enqueue_read_fixed(j.file_idx, j.align_offs, dst, j.read_len, (uint16_t) b, ud)) {
+                GGML_ABORT("jt_prefill_stream: slab enqueue_read_fixed failed L%d slab=%zu", il, si);
+            }
+            pp_ssd_bytes_d0 += j.read_len;
+            ++pp_d0_slabs;
+        }
+        ++bounce_io_inflight_total;
+        pp_ssd_bytes += j.read_len;
+        nvme_t3_ssd_bytes += j.read_len;
+    }
+
+    uint8_t * bounce_slot_part_ptr(const group & g, int32_t b, size_t ip) const {
+        return g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride + g.bounce_part_offs[ip];
+    }
+
+    const uint8_t * bounce_slot_expert_ptr(const group & g, int32_t b, size_t ip) const {
+        if (g.epack_enabled) return bounce_slot_part_ptr(g, b, ip);
+        return bounce_slot_part_ptr(g, b, ip) + g.bounce_head_pad[(size_t) b * g.banks.size() + ip];
+    }
+
+    void poll_bounce_events(ggml_backend * backend) {
+#ifdef GGML_USE_CUDA
+        if (!backend || !ggml_backend_is_cuda(backend)) return;
+        for (int k = 0; k < GGML_CUDA_COPY_RING_EVENTS; ++k) {
+            if (!ring_ev_pending[k]) continue;
+            if (ggml_backend_cuda_copy_stream_ring_event_ready(backend, k)) {
+                ring_ev_pending[k] = false;
+                const uint64_t g_done = ring_ev_gen[k];
+                for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+                    if (bounce_state[b] == 4 && bounce_ev_slot[b] == k && bounce_ev_gen[b] == g_done) {
+                        bounce_state[b] = 0;
+                    }
+                }
+            }
+        }
+#else
+        GGML_UNUSED(backend);
+#endif
+    }
+
+    void flush_bounce_h2d_event(ggml_backend * backend) {
+#ifdef GGML_USE_CUDA
+        if (unrecorded_h2d_count <= 0 || !backend || !ggml_backend_is_cuda(backend)) return;
+        poll_bounce_events(backend);
+        int k = -1;
+        for (int tries = 0; tries < GGML_CUDA_COPY_RING_EVENTS; ++tries) {
+            const int cand = (next_ring_ev + tries) % GGML_CUDA_COPY_RING_EVENTS;
+            if (!ring_ev_pending[cand]) { k = cand; break; }
+        }
+        if (k < 0) {
+            k = next_ring_ev;
+            ggml_backend_cuda_copy_stream_ring_event_sync(backend, k);
+            ring_ev_pending[k] = false;
+            const uint64_t g_done = ring_ev_gen[k];
+            for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+                if (bounce_state[b] == 4 && bounce_ev_slot[b] == k && bounce_ev_gen[b] == g_done) {
+                    bounce_state[b] = 0;
+                }
+            }
+        }
+        const uint64_t gen = ring_gen_counter++;
+        ggml_backend_cuda_copy_stream_record_ring_event(backend, k);
+        ring_ev_pending[k] = true;
+        ring_ev_gen[k] = gen;
+        next_ring_ev = (k + 1) % GGML_CUDA_COPY_RING_EVENTS;
+        for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+            if (bounce_state[b] == 3) {
+                bounce_state[b] = 4;
+                bounce_ev_slot[b] = k;
+                bounce_ev_gen[b] = gen;
+            }
+        }
+        unrecorded_h2d_count = 0;
+#else
+        GGML_UNUSED(backend);
+#endif
+    }
+
+    int32_t alloc_free_bounce_slot(ggml_backend * backend) {
+        for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+            if (bounce_state[b] == 0) return b;
+        }
+        poll_bounce_events(backend);
+        for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+            if (bounce_state[b] == 0) return b;
+        }
+        if (unrecorded_h2d_count > 0) {
+            flush_bounce_h2d_event(backend);
+            poll_bounce_events(backend);
+            for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+                if (bounce_state[b] == 0) return b;
+            }
+        }
+        return -1;
+    }
+
+    void submit_bounce_h2d(ggml_backend * backend, group & g, int32_t b, int32_t bank_idx) {
+#ifdef GGML_USE_CUDA
+        const int32_t e = bounce_expert[b];
+        const int32_t bank_base = (bank_idx == 1 && g.stream_double_buf) ? g.cache.n_expert : 0;
+        const size_t vs = (size_t) (bank_base + e);
+        for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+            ggml_tensor * bank = g.banks[ip];
+            const size_t expert_size = bank->nb[2];
+            ggml_backend_cuda_set_tensor_async_copy(backend, bank,
+                    bounce_slot_expert_ptr(g, b, ip), vs * expert_size, expert_size);
+            pp_h2d_bytes += expert_size;
+        }
+        devices[(size_t) g.device].copy_stream_pending = true;
+        bounce_state[b] = 3;
+        ++unrecorded_h2d_count;
+        if (unrecorded_h2d_count >= 8) {
+            flush_bounce_h2d_event(backend);
+        }
+#else
+        GGML_UNUSED(backend); GGML_UNUSED(g); GGML_UNUSED(b); GGML_UNUSED(bank_idx);
+#endif
+    }
+
+    void enqueue_bounce_expert(group & g, int32_t il, int32_t e, int32_t b) {
+        const layer & l = layers[(size_t) il];
+        bounce_state[b] = 1;
+        bounce_layer[b] = il;
+        bounce_expert[b] = e;
+        bounce_slab_idx[b] = -1;
+        if (g.epack_enabled) {
+            bounce_io_rem[b] = 1;
+            const uint64_t align_offs = g.epack_data_offset +
+                    ((uint64_t) l.owner * (uint64_t) g.cache.n_expert + (uint64_t) e) * g.epack_record_stride;
+            uint8_t * dst = g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride;
+            bounce_file_idx[b][0] = g.epack_file_idx;
+            bounce_align_offs[b][0] = align_offs;
+            bounce_align_len[b][0] = g.epack_read_len;
+            bounce_min_valid[b][0] = g.epack_read_len;
+            const uint64_t ud = STREAM_UD_TAG | ((uint64_t) b << 16);
+            if (!nvme_ring.enqueue_read_fixed(g.epack_file_idx, align_offs, dst, g.epack_read_len, (uint16_t) b, ud)) {
+                GGML_ABORT("jt_prefill_stream: epack enqueue_read_fixed failed L%d E%d", il, e);
+            }
+            ++bounce_io_inflight_total;
+            pp_ssd_bytes += g.epack_read_len;
+            nvme_t3_ssd_bytes += g.epack_read_len;
+            return;
+        }
+        const size_t n_parts = l.nvme_locs.size();
+        GGML_ASSERT(n_parts > 0 && n_parts <= 4);
+        bounce_io_rem[b] = (uint8_t) n_parts;
+        for (size_t ip = 0; ip < n_parts; ++ip) {
+            const auto & loc = l.nvme_locs[ip];
+            const uint64_t raw_offs = (uint64_t) loc.file_offs + (uint64_t) e * (uint64_t) loc.stride;
+            const uint64_t align_offs = raw_offs & ~uint64_t(4095);
+            const uint16_t head_pad = (uint16_t) (raw_offs - align_offs);
+            const uint32_t valid_len = (uint32_t) loc.stride;
+            const uint32_t align_len = (uint32_t) (((size_t) head_pad + (size_t) valid_len + 4095u) & ~size_t(4095));
+            g.bounce_head_pad[(size_t) b * n_parts + ip] = head_pad;
+            uint8_t * dst = bounce_slot_part_ptr(g, b, ip);
+            bounce_file_idx[b][ip] = loc.file_idx;
+            bounce_align_offs[b][ip] = align_offs;
+            bounce_align_len[b][ip] = align_len;
+            bounce_min_valid[b][ip] = (uint32_t) ((size_t) head_pad + (size_t) valid_len);
+            const uint64_t ud = STREAM_UD_TAG | ((uint64_t) b << 16) | (uint64_t) ip;
+            if (!nvme_ring.enqueue_read_fixed(loc.file_idx, align_offs, dst, align_len, (uint16_t) b, ud)) {
+                GGML_ABORT("jt_prefill_stream: gguf enqueue_read_fixed failed L%d E%d P%zu", il, e, ip);
+            }
+            ++bounce_io_inflight_total;
+            pp_ssd_bytes += align_len;
+            nvme_t3_ssd_bytes += align_len;
+        }
+    }
+
+    bool any_stream_ring_inflight() const {
+        return nvme_ring.inflight() > 0 || (stripe_enabled && stripe_ring.inflight() > 0);
+    }
+
+    void handle_stream_cqe(ggml_backend * backend, group & g, const llama_nvme_uring::completion & cqe, llama_nvme_uring & src_ring) {
+        if ((cqe.user_data & STREAM_UD_TAG) == 0) {
+            // reap any stray decode CQE safely
+            const uint16_t mid = (uint16_t) cqe.user_data;
+            if (mid < nvme_meta_pool.size() && nvme_meta_pool[mid].active) {
+                nvme_req_meta m = nvme_meta_pool[mid];
+                nvme_meta_pool[mid].active = false;
+                nvme_meta_free.push_back(mid);
+                group & mg = groups[(size_t) m.group_idx];
+                if (mg.ram_slot_inflight[(size_t) m.ram_slot] > 0) --mg.ram_slot_inflight[(size_t) m.ram_slot];
+            }
+            return;
+        }
+        const int32_t b = (int32_t) ((cqe.user_data >> 16) & 0xFFFFu);
+        GGML_ASSERT(b >= 0 && b < STREAM_BOUNCE_SLOTS);
+        if (bounce_io_inflight_total > 0) --bounce_io_inflight_total;
+        if ((cqe.user_data & STREAM_SLAB_TAG) != 0) {
+            GGML_ASSERT(bounce_io_rem[b] > 0);
+            --bounce_io_rem[b];
+            const int32_t si = bounce_slab_idx[b];
+            if (bounce_layer[b] != pref_il || !pref_use_slab || si < 0 || (size_t) si >= pref_slabs.size()) {
+                bounce_state[b] = 0;
+                return;
+            }
+            const stream_slab_job & j = pref_slabs[(size_t) si];
+            if (cqe.res < (int32_t) j.min_valid) {
+                uint8_t * dst = g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride;
+                const bool is_d1 = (cqe.user_data & STREAM_DRIVE1_TAG) != 0;
+                const uint16_t fidx = is_d1 ? 0 : j.file_idx;
+                const uint64_t foff = is_d1 ? j.stripe_offs : j.align_offs;
+                if (!src_ring.pread_exact(fidx, foff, dst, j.read_len, j.min_valid)) {
+                    GGML_ABORT("jt_prefill_stream: slab pread_exact failed (cqe=%d drive=%d) L%d slab=%d",
+                            cqe.res, (int) is_d1, bounce_layer[b], si);
+                }
+            }
+            if (backend == nullptr) {
+                bounce_state[b] = 0;
+            } else if (!slab_has_active(j)) {
+                bounce_state[b] = 0;
+                ++pref_slabs_done;
+            } else if (pref_bank_writable) {
+                submit_bounce_slab_h2d(backend, g, b, pref_bank);
+                ++pref_slabs_done;
+            } else {
+                bounce_state[b] = 2; // STAGED_WAIT_BANK
+            }
+            return;
+        }
+        const size_t ip = (size_t) (cqe.user_data & 0xFFFFu);
+        GGML_ASSERT(ip < 4);
+        if (cqe.res < (int32_t) bounce_min_valid[b][ip]) {
+            uint8_t * dst = g.epack_enabled
+                    ? (g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride)
+                    : bounce_slot_part_ptr(g, b, ip);
+            if (!src_ring.pread_exact(bounce_file_idx[b][ip], bounce_align_offs[b][ip],
+                    dst, bounce_align_len[b][ip], bounce_min_valid[b][ip])) {
+                GGML_ABORT("jt_prefill_stream: pread_exact failed (cqe=%d) L%d E%d",
+                        cqe.res, bounce_layer[b], bounce_expert[b]);
+            }
+        }
+        GGML_ASSERT(bounce_io_rem[b] > 0);
+        --bounce_io_rem[b];
+        if (bounce_io_rem[b] == 0) {
+            const int32_t bl = bounce_layer[b];
+            const int32_t be = bounce_expert[b];
+            if (bl != pref_il || (pref_active_known && !pref_active_mask[(size_t) be])) {
+                // speculative read wasn't needed or layer already moved on; recycle slot
+                bounce_state[b] = 0;
+            } else if (pref_bank_writable && backend != nullptr) {
+                submit_bounce_h2d(backend, g, b, pref_bank);
+                pref_loaded[(size_t) be] = 2;
+            } else {
+                bounce_state[b] = 2; // STAGED_WAIT_BANK
+            }
+        }
+    }
+
+    size_t reap_stream_cqes(ggml_backend * backend, group & g, bool wait_one) {
+        size_t total_n = 0;
+        if (nvme_ring.inflight() > 0) {
+            nvme_cqe_buf.clear();
+            const size_t n0 = nvme_ring.reap(nvme_cqe_buf, false);
+            for (size_t i = 0; i < n0; ++i) handle_stream_cqe(backend, g, nvme_cqe_buf[i], nvme_ring);
+            total_n += n0;
+        }
+        if (stripe_enabled && stripe_ring.inflight() > 0) {
+            stripe_cqe_buf.clear();
+            const size_t n1 = stripe_ring.reap(stripe_cqe_buf, false);
+            for (size_t i = 0; i < n1; ++i) handle_stream_cqe(backend, g, stripe_cqe_buf[i], stripe_ring);
+            total_n += n1;
+        }
+        if (total_n > 0 || !wait_one) {
+            return total_n;
+        }
+        const bool d0_inf = nvme_ring.inflight() > 0;
+        const bool d1_inf = stripe_enabled && stripe_ring.inflight() > 0;
+        if (d0_inf && d1_inf) {
+            nvme_ring.submit(0);
+            stripe_ring.submit(0);
+            llama_nvme_uring::wait_any_ready(nvme_ring, stripe_ring, 2);
+            nvme_cqe_buf.clear();
+            const size_t n0 = nvme_ring.reap(nvme_cqe_buf, false);
+            for (size_t i = 0; i < n0; ++i) handle_stream_cqe(backend, g, nvme_cqe_buf[i], nvme_ring);
+            stripe_cqe_buf.clear();
+            const size_t n1 = stripe_ring.reap(stripe_cqe_buf, false);
+            for (size_t i = 0; i < n1; ++i) handle_stream_cqe(backend, g, stripe_cqe_buf[i], stripe_ring);
+            total_n += n0 + n1;
+        } else if (d0_inf) {
+            nvme_cqe_buf.clear();
+            const size_t n0 = nvme_ring.reap(nvme_cqe_buf, true);
+            for (size_t i = 0; i < n0; ++i) handle_stream_cqe(backend, g, nvme_cqe_buf[i], nvme_ring);
+            total_n += n0;
+        } else if (d1_inf) {
+            stripe_cqe_buf.clear();
+            const size_t n1 = stripe_ring.reap(stripe_cqe_buf, true);
+            for (size_t i = 0; i < n1; ++i) handle_stream_cqe(backend, g, stripe_cqe_buf[i], stripe_ring);
+            total_n += n1;
+        }
+        return total_n;
+    }
+
+    void flush_staged_bounce_to_h2d(ggml_backend * backend, group & g) {
+        if (!pref_bank_writable || !backend) return;
+        for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+            if (bounce_state[b] != 2) continue;
+            const int32_t bl = bounce_layer[b];
+            if (bounce_slab_idx[b] >= 0) {
+                const int32_t si = bounce_slab_idx[b];
+                if (bl != pref_il || !pref_use_slab || (size_t) si >= pref_slabs.size()) {
+                    bounce_state[b] = 0;
+                } else if (!slab_has_active(pref_slabs[(size_t) si])) {
+                    bounce_state[b] = 0;
+                    ++pref_slabs_done;
+                } else {
+                    submit_bounce_slab_h2d(backend, g, b, pref_bank);
+                    ++pref_slabs_done;
+                }
+                continue;
+            }
+            const int32_t be = bounce_expert[b];
+            if (bl != pref_il || (pref_active_known && !pref_active_mask[(size_t) be])) {
+                bounce_state[b] = 0;
+            } else {
+                submit_bounce_h2d(backend, g, b, pref_bank);
+                pref_loaded[(size_t) be] = 2;
+            }
+        }
+    }
+
+    // pump one non-blocking step of prefill streaming (io_uring + copy-stream H2D)
+    bool pump_prefill_layer(ggml_backend * backend, group & g, int32_t max_ram_chunk) {
+        if (pref_il < 0 || !backend) return false;
+        const layer & pl = layers[(size_t) pref_il];
+        const int32_t ne = g.cache.n_expert;
+        const int32_t bank_base = (pref_bank == 1 && g.stream_double_buf) ? ne : 0;
+        const int32_t pin_base = g.nvme_backed ? g.ram_pin_base[(size_t) pl.owner] : -1;
+        bool did_work = false;
+
+        if (g.nvme_backed && pin_base < 0) {
+            poll_bounce_events(backend);
+            if (pref_bank_writable) {
+                flush_staged_bounce_to_h2d(backend, g);
+            }
+            if (any_stream_ring_inflight()) {
+                if (reap_stream_cqes(backend, g, false) > 0) did_work = true;
+            }
+            const size_t max_qd = (size_t) prefill_qd;
+            if (pref_use_slab) {
+                bool queued_d0 = false;
+                bool queued_d1 = false;
+                // pump drive 1 first so drive 0 doesn't hog all the bounce slots
+                if (stripe_enabled && !pref_slabs_d1.empty()) {
+                    const size_t d1_qd = (size_t) stripe_qd;
+                    while (pref_next_d1 < pref_slabs_d1.size()) {
+                        const size_t si = pref_slabs_d1[pref_next_d1];
+                        if (!slab_has_active(pref_slabs[si])) {
+                            ++pref_next_d1;
+                            ++pref_slabs_done;
+                            continue;
+                        }
+                        if (stripe_ring.inflight() >= d1_qd) break;
+                        const int32_t b = alloc_free_bounce_slot(backend);
+                        if (b < 0) break;
+                        enqueue_bounce_slab(g, pref_il, si, b);
+                        ++pref_next_d1;
+                        queued_d1 = true;
+                        did_work = true;
+                    }
+                }
+                const size_t d0_qd = (stripe_enabled && pref_next_d1 < pref_slabs_d1.size())
+                        ? std::min<size_t>(max_qd, (size_t) std::max<int32_t>(4, STREAM_BOUNCE_SLOTS - stripe_qd - 8))
+                        : max_qd;
+                while (pref_next_d0 < pref_slabs_d0.size()) {
+                    const size_t si = pref_slabs_d0[pref_next_d0];
+                    if (!slab_has_active(pref_slabs[si])) {
+                        ++pref_next_d0;
+                        ++pref_slabs_done;
+                        continue;
+                    }
+                    if (nvme_ring.inflight() >= d0_qd) break;
+                    const int32_t b = alloc_free_bounce_slot(backend);
+                    if (b < 0) break;
+                    enqueue_bounce_slab(g, pref_il, si, b);
+                    ++pref_next_d0;
+                    queued_d0 = true;
+                    did_work = true;
+                }
+                pref_next_slab = pref_next_d0 + pref_next_d1;
+                if (queued_d1) stripe_ring.submit(0);
+                if (queued_d0) nvme_ring.submit(0);
+                return did_work;
+            }
+            const int32_t * ram_slots = g.ram_cache.slot_map[(size_t) pl.owner];
+            bool queued_sqe = false;
+            while (pref_next_e < ne) {
+                const int32_t e = pref_next_e;
+                if (pref_active_known && !pref_active_mask[(size_t) e]) {
+                    ++pref_next_e;
+                    continue;
+                }
+                if (pref_loaded[(size_t) e] != 0) {
+                    ++pref_next_e;
+                    continue;
+                }
+                if (pref_bank_writable && ram_slots && ram_slots[e] >= 0 &&
+                        g.ram_slot_inflight[(size_t) ram_slots[e]] == 0) {
+                    const int32_t rs = ram_slots[e];
+                    const size_t vs = (size_t) (bank_base + e);
+                    for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                        ggml_tensor * bank = g.banks[ip];
+                        const size_t expert_size = bank->nb[2];
+#ifdef GGML_USE_CUDA
+                        ggml_backend_cuda_set_tensor_async_copy(backend, bank,
+                                nvme_ram_expert_ptr(g, rs, ip), vs * expert_size, expert_size);
+#endif
+                        pp_h2d_bytes += expert_size;
+                    }
+                    devices[(size_t) g.device].copy_stream_pending = true;
+                    pref_loaded[(size_t) e] = 2;
+                    ++nvme_t2_ram_hits;
+                    ++pref_next_e;
+                    did_work = true;
+                    continue;
+                }
+                if (nvme_ring.inflight() >= max_qd) break;
+                const int32_t b = alloc_free_bounce_slot(backend);
+                if (b < 0) break;
+                enqueue_bounce_expert(g, pref_il, e, b);
+                pref_loaded[(size_t) e] = 1;
+                ++pref_next_e;
+                queued_sqe = true;
+                did_work = true;
+            }
+            if (queued_sqe) {
+                nvme_ring.submit(0);
+            }
+            return did_work;
+        }
+
+        // fast path for pinned RAM layers or regular host-RAM models
+        if (!pref_bank_writable) return false;
+        int32_t submitted = 0;
+        while (pref_next_e < ne && submitted < max_ram_chunk) {
+            if (pref_active_known && !pref_active_mask[(size_t) pref_next_e]) {
+                ++pref_next_e;
+                continue;
+            }
+            if (pref_loaded[(size_t) pref_next_e] != 0) {
+                ++pref_next_e;
+                continue;
+            }
+            if (g.nvme_backed && pin_base >= 0) {
+                const int32_t e = pref_next_e++;
+                const int32_t rs = pin_base + e;
+                const size_t vs = (size_t) (bank_base + e);
+                for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                    ggml_tensor * bank = g.banks[ip];
+                    const size_t expert_size = bank->nb[2];
+#ifdef GGML_USE_CUDA
+                    ggml_backend_cuda_set_tensor_async_copy(backend, bank,
+                            nvme_ram_expert_ptr(g, rs, ip), vs * expert_size, expert_size);
+#endif
+                    pp_h2d_bytes += expert_size;
+                }
+                ++nvme_t2_pin_hits;
+                ++nvme_t2_ram_hits;
+                pref_loaded[(size_t) e] = 2;
+                devices[(size_t) g.device].copy_stream_pending = true;
+                ++submitted;
+                did_work = true;
+            } else {
+                // coalesce contiguous runs so PCIe stays saturated
+                const int32_t e0 = pref_next_e;
+                int32_t run = 1;
+                while (e0 + run < ne && submitted + run < max_ram_chunk &&
+                        pref_loaded[(size_t) (e0 + run)] == 0 &&
+                        (!pref_active_known || pref_active_mask[(size_t) (e0 + run)])) {
+                    ++run;
+                }
+                const size_t vs0 = (size_t) (bank_base + e0);
+                for (size_t ip = 0; ip < pl.experts.size(); ++ip) {
+                    const ggml_tensor * w = pl.experts[ip];
+                    ggml_tensor * bank = g.banks[ip];
+                    const size_t expert_size = w->nb[2];
+#ifdef GGML_USE_CUDA
+                    ggml_backend_cuda_set_tensor_async_copy(backend, bank,
+                            (const uint8_t *) w->data + (size_t) e0 * expert_size,
+                            vs0 * expert_size, (size_t) run * expert_size);
+#endif
+                    pp_h2d_bytes += (size_t) run * expert_size;
+                }
+                for (int32_t r = 0; r < run; ++r) pref_loaded[(size_t) (e0 + r)] = 2;
+                pref_next_e = e0 + run;
+                devices[(size_t) g.device].copy_stream_pending = true;
+                submitted += run;
+                did_work = true;
+            }
+        }
+        return did_work;
+    }
+
+    void bg_stream_loop() {
+#ifdef GGML_USE_CUDA
+        std::unique_lock<std::mutex> lk(bg_mtx);
+        while (true) {
+            bg_cv.wait(lk, [&]() { return bg_stop || (bg_job_active && !bg_job_done); });
+            if (bg_stop) break;
+            ggml_backend * be = bg_backend;
+            group * gp = bg_group;
+            lk.unlock();
+
+            const int32_t ne = gp->cache.n_expert;
+            bool synced_active = false;
+            while (true) {
+                if (bg_cancel.load(std::memory_order_acquire)) {
+                    if (any_stream_ring_inflight()) {
+                        if (nvme_ring.inflight() > 0) nvme_ring.submit(0);
+                        if (stripe_enabled && stripe_ring.inflight() > 0) stripe_ring.submit(0);
+                        while (bounce_io_inflight_total > 0 && any_stream_ring_inflight()) {
+                            reap_stream_cqes(nullptr, *gp, true);
+                        }
+                    }
+                    break;
+                }
+                if (!synced_active && bg_active_ready.load(std::memory_order_acquire)) {
+                    pref_active_mask = bg_active_mask_buf;
+                    pref_active_known = true;
+                    synced_active = true;
+                }
+                pump_prefill_layer(be, *gp, 64);
+                if (pref_use_slab) {
+                    if (pref_next_d0 >= pref_slabs_d0.size() && pref_next_d1 >= pref_slabs_d1.size() &&
+                            pref_slabs_done >= pref_slabs.size() && bounce_io_inflight_total == 0) {
+                        break;
+                    }
+                } else if (synced_active) {
+                    int32_t rem = 0;
+                    for (int32_t e = 0; e < ne; ++e) {
+                        if (pref_active_mask[(size_t) e] && pref_loaded[(size_t) e] != 2) ++rem;
+                    }
+                    if (rem == 0) break;
+                } else if (pref_next_e >= ne && !any_stream_ring_inflight()) {
+                    break;
+                }
+                if (any_stream_ring_inflight()) {
+                    if (!reap_stream_cqes(be, *gp, synced_active)) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    }
+                } else {
+                    flush_bounce_h2d_event(be);
+                    poll_bounce_events(be);
+                    if (alloc_free_bounce_slot(be) < 0) {
+                        ggml_backend_cuda_copy_stream_synchronize(be);
+                        poll_bounce_events(be);
+                    }
+                }
+            }
+            flush_bounce_h2d_event(be);
+
+            lk.lock();
+            bg_job_done = true;
+            bg_done_cv.notify_all();
+        }
+#endif
+    }
+
+    void ensure_bg_stream_thread() {
+        if (!bg_stream_thread.joinable()) {
+            bg_stream_thread = std::thread([this]() { bg_stream_loop(); });
+        }
+    }
+
+    void cancel_bg_stream_job() {
+        std::unique_lock<std::mutex> lk(bg_mtx);
+        if (!bg_job_active) return;
+        bg_cancel.store(true, std::memory_order_release);
+        bg_done_cv.wait(lk, [&]() { return bg_job_done; });
+        bg_job_active = false;
+        bg_job_done = false;
+        bg_cancel.store(false, std::memory_order_release);
+    }
+
+    void finalize_stream_pass(ggml_backend * backend) {
+        if (!stream_pass_active) return;
+        cancel_bg_stream_job();
+        group * gp = (stream_active_group >= 0 && (size_t) stream_active_group < groups.size())
+                ? &groups[(size_t) stream_active_group] : nullptr;
+        pref_il = -1;
+        if (gp && gp->nvme_backed) {
+            if (any_stream_ring_inflight()) {
+                if (nvme_ring.inflight() > 0) nvme_ring.submit(0);
+                if (stripe_enabled && stripe_ring.inflight() > 0) stripe_ring.submit(0);
+                while (bounce_io_inflight_total > 0 && any_stream_ring_inflight()) {
+                    reap_stream_cqes(nullptr, *gp, true);
+                }
+            }
+        }
+#ifdef GGML_USE_CUDA
+        if (backend && ggml_backend_is_cuda(backend)) {
+            // wait for bounce H2D + RAM seeding D2H to finish before decode starts
+            ggml_backend_cuda_copy_stream_synchronize(backend);
+            if (gp) devices[(size_t) gp->device].copy_stream_pending = false;
+        }
+#endif
+        for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+            bounce_state[b] = 0;
+            bounce_io_rem[b] = 0;
+        }
+        for (int k = 0; k < GGML_CUDA_COPY_RING_EVENTS; ++k) ring_ev_pending[k] = false;
+        unrecorded_h2d_count = 0;
+
+        // keep the last 1-2 streamed layers registered at class-0 so decode hits them for free
+        if (gp) {
+            const int32_t ne = gp->cache.n_expert;
+            for (int b = 0; b < 2; ++b) {
+                const int32_t last_il = stream_last_il[b];
+                if (last_il < 0 || (size_t) last_il >= layers.size()) continue;
+                const int32_t owner = layers[(size_t) last_il].owner;
+                const int32_t bank_base = (b == 1 && gp->stream_double_buf) ? ne : 0;
+                if (stream_last_active[b].size() == (size_t) ne) {
+                    for (int32_t e = 0; e < ne; ++e) {
+                        if (stream_last_active[b][(size_t) e]) {
+                            gp->cache.register_inplace_slot(owner, e, bank_base + e);
+                        }
+                    }
+                }
+                stream_last_il[b] = -1;
+                stream_last_active[b].clear();
+            }
+            if (cache_router_bias_enabled && backend != nullptr) {
+                for (int32_t il : gp->layers) {
+                    if (layers[(size_t) il].owner == il) {
+                        update_router_bias(backend, il);
+                    }
+                }
+            }
+        }
+        pref_use_slab = false;
+        stream_pass_active = false;
+        stream_active_group = -1;
+    }
+
+    bool copy_prefill_stream(ggml_backend * backend, int32_t il, const ggml_tensor * src, ggml_tensor * dst,
+            const ggml_tensor * selected, int64_t T, int64_t K) {
+#ifdef GGML_USE_CUDA
+        const int64_t t_cb0 = ggml_time_us();
+        ++nvme_layer_gen;
+        layer & l = layers[(size_t) il];
+        group & g = groups[(size_t) l.group];
+        device & d = devices[(size_t) g.device];
+        const int32_t ne = g.cache.n_expert;
+        const bool use_double = g.stream_double_buf && (T >= 256);
+        const int32_t reserved_slots = use_double ? (2 * ne) : ne;
+        const int32_t bank_idx = (use_double && (l.stream_idx & 1)) ? 1 : 0;
+        const int32_t bank_base = (bank_idx == 1 && use_double) ? ne : 0;
+        const int32_t pin_base = g.nvme_backed ? g.ram_pin_base[(size_t) l.owner] : -1;
+
+        // first streaming layer of this pass: drain leftover decode IO and clear only [0..reserved_slots-1]
+        if (!stream_pass_active || stream_active_group != l.group) {
+            if (stream_pass_active) {
+                finalize_stream_pass(backend);
+            }
+            if (g.nvme_backed) {
+                if (nvme_ring.inflight() > 0) {
+                    size_t du = 0, db = 0;
+                    nvme_ring.submit(0);
+                    while (nvme_ring.inflight() > 0) {
+                        nvme_reap_completions(true, nullptr, false, -1, du, db);
+                    }
+                }
+                ensure_bounce_ring(g);
+            }
+            if (d.copy_stream_pending) {
+                ggml_backend_cuda_copy_stream_synchronize(backend);
+                d.copy_stream_pending = false;
+            }
+            g.cache.invalidate_slot_range(0, reserved_slots);
+            stream_pass_active = true;
+            stream_active_group = l.group;
+            stream_last_il[0] = stream_last_il[1] = -1;
+            stream_last_active[0].clear();
+            stream_last_active[1].clear();
+            pref_il = -1;
+            pref_use_slab = false;
+            for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+                bounce_state[b] = 0;
+                bounce_io_rem[b] = 0;
+                bounce_slab_idx[b] = -1;
+            }
+            for (int k = 0; k < GGML_CUDA_COPY_RING_EVENTS; ++k) ring_ev_pending[k] = false;
+            unrecorded_h2d_count = 0;
+            bounce_io_inflight_total = 0;
+            if (stream_identity_map.size() != (size_t) ne) {
+                stream_identity_map.resize((size_t) ne);
+                for (int32_t e = 0; e < ne; ++e) stream_identity_map[(size_t) e] = e;
+            }
+        }
+
+        // D2H selected_experts and sync stream 0 (bg_stream_thread keeps overlapping NVMe + H2D in the meantime)
+        ids.resize(ggml_nelements(selected));
+        ggml_backend_tensor_get_async(backend, selected, ids.data(), 0, ggml_nbytes(selected));
+        ggml_backend_synchronize(backend);
+
+        std::vector<uint8_t> active_mask((size_t) ne, 0);
+        std::vector<uint32_t> freq((size_t) ne, 0);
+        int32_t n_active = 0;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const int32_t e = ids[i];
+            if (e < 0 || e >= ne) continue;
+            if (!active_mask[(size_t) e]) {
+                active_mask[(size_t) e] = 1;
+                ++n_active;
+            }
+            ++freq[(size_t) e];
+        }
+        pp_calls += 1;
+        pp_tokens += (uint64_t) T;
+        pp_active_exps += (uint64_t) n_active;
+        pp_total_exps += (uint64_t) ne;
+
+        int64_t layer_ovl_us = 0;
+        int64_t layer_fin_us = 0;
+        if (g.nvme_backed && pin_base < 0) {
+            bool used_bg = false;
+            {
+                std::lock_guard<std::mutex> lk(bg_mtx);
+                used_bg = bg_job_active && pref_il == il;
+            }
+            if (used_bg) {
+                const int64_t t_hand = ggml_time_us();
+                layer_ovl_us = std::max<int64_t>(0, t_hand - bg_job_start_us);
+                pp_overlap_us += (uint64_t) layer_ovl_us;
+                bg_active_mask_buf = active_mask;
+                bg_active_ready.store(true, std::memory_order_release);
+                {
+                    std::unique_lock<std::mutex> lk(bg_mtx);
+                    bg_done_cv.wait(lk, [&]() { return bg_job_done; });
+                    bg_job_active = false;
+                    bg_job_done = false;
+                }
+                layer_fin_us = std::max<int64_t>(0, ggml_time_us() - t_hand);
+                pp_finish_io_us += (uint64_t) layer_fin_us;
+                nvme_wait_us_total += (uint64_t) layer_fin_us;
+            } else {
+                cancel_bg_stream_job();
+                const bool want_slab = can_use_gguf_slab(g, il) && (T >= (int64_t) prefill_slab_min_t || n_active * 100 >= ne * 82);
+                if (pref_il != il || pref_use_slab != want_slab) {
+                    pref_il = il;
+                    pref_bank = bank_idx;
+                    pref_bank_writable = true;
+                    pref_next_e = 0;
+                    pref_loaded.assign((size_t) ne, 0);
+                    pref_use_slab = want_slab;
+                    if (want_slab) {
+                        build_prefill_slabs(g, il);
+                        ++pp_slab_layers;
+                    }
+                } else {
+                    pref_bank_writable = true;
+                }
+                if (!pref_use_slab) {
+                    // already in warm VRAM — fast D2D copy on stream 0, zero NVMe/PCIe traffic
+                    const int32_t * vram_slots = g.cache.slot_map[(size_t) l.owner];
+                    if (vram_slots) {
+                        for (int32_t e = 0; e < ne; ++e) {
+                            if (!active_mask[(size_t) e] || pref_loaded[(size_t) e] != 0) continue;
+                            const int32_t vs = vram_slots[e];
+                            if (vs >= reserved_slots && vs < g.n_slots) {
+                                for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                                    ggml_tensor * bank = g.banks[ip];
+                                    const size_t expert_size = bank->nb[2];
+                                    ggml_backend_cuda_copy_d2d_async(backend, bank,
+                                            (size_t) (bank_base + e) * expert_size,
+                                            bank, (size_t) vs * expert_size, expert_size);
+                                }
+                                pref_loaded[(size_t) e] = 2;
+                            }
+                        }
+                    }
+                }
+                pref_active_known = true;
+                pref_active_mask = active_mask;
+
+                const int64_t t_fin0 = ggml_time_us();
+                flush_staged_bounce_to_h2d(backend, g);
+                while (true) {
+                    pump_prefill_layer(backend, g, 64);
+                    if (pref_use_slab) {
+                        if (pref_next_d0 >= pref_slabs_d0.size() && pref_next_d1 >= pref_slabs_d1.size() &&
+                                pref_slabs_done >= pref_slabs.size() && bounce_io_inflight_total == 0) {
+                            break;
+                        }
+                    } else {
+                        int32_t rem_active = 0;
+                        for (int32_t e = 0; e < ne; ++e) {
+                            if (active_mask[(size_t) e] && pref_loaded[(size_t) e] != 2) ++rem_active;
+                        }
+                        if (rem_active == 0) break;
+                    }
+                    if (any_stream_ring_inflight()) {
+                        reap_stream_cqes(backend, g, true);
+                    } else {
+                        flush_bounce_h2d_event(backend);
+                        poll_bounce_events(backend);
+                        if (alloc_free_bounce_slot(backend) < 0) {
+                            ggml_backend_cuda_copy_stream_synchronize(backend);
+                            poll_bounce_events(backend);
+                        }
+                    }
+                }
+                flush_bounce_h2d_event(backend);
+                layer_fin_us = std::max<int64_t>(0, ggml_time_us() - t_fin0);
+                pp_finish_io_us += (uint64_t) layer_fin_us;
+                nvme_wait_us_total += (uint64_t) layer_fin_us;
+            }
+        } else {
+            cancel_bg_stream_job();
+            pref_use_slab = false;
+            if (pref_il != il) {
+                pref_il = il;
+                pref_bank = bank_idx;
+                pref_bank_writable = true;
+                pref_next_e = 0;
+                pref_loaded.assign((size_t) ne, 0);
+            } else {
+                pref_bank_writable = true;
+            }
+            pref_active_known = true;
+            pref_active_mask = active_mask;
+
+            const int64_t t_fin0 = ggml_time_us();
+            while (pref_next_e < ne) {
+                pump_prefill_layer(backend, g, ne);
+            }
+            layer_fin_us = std::max<int64_t>(0, ggml_time_us() - t_fin0);
+            pp_pinned_h2d_us += (uint64_t) layer_fin_us;
+        }
+
+        // sync stream 0 to copy stream 7 and upload identity slot_map
+        ggml_backend_cuda_copy_stream_sync_to_compute(backend);
+        d.copy_stream_pending = false;
+        ggml_backend_tensor_set_async(backend, dst, stream_identity_map.data(), 0, ggml_nbytes(src));
+
+        // seed hottest prefill experts into warm VRAM (D2D) and dynamic RAM (D2H)
+        const int32_t warm_base = reserved_slots;
+        const int32_t warm_slots = std::max<int32_t>(0, g.n_slots - reserved_slots);
+        const int32_t m_vram = (warm_slots > 0 && g.n_owners > 0 && prefill_seed_vram_cfg > 0)
+                ? std::min<int32_t>(prefill_seed_vram_cfg, std::max<int32_t>(1, warm_slots / g.n_owners))
+                : 0;
+        const int32_t m_ram = (g.nvme_backed && pin_base < 0 && g.n_ram_slots > 0 &&
+                g.n_unpinned_owners > 0 && prefill_seed_ram_cfg > 0)
+                ? std::min<int32_t>(prefill_seed_ram_cfg, std::max<int32_t>(1, g.n_ram_slots / g.n_unpinned_owners))
+                : 0;
+
+        if ((m_vram > 0 || m_ram > 0) && l.owner == il) {
+            std::vector<int32_t> hot_exps;
+            hot_exps.reserve((size_t) n_active);
+            for (int32_t e = 0; e < ne; ++e) {
+                if (active_mask[(size_t) e]) hot_exps.push_back(e);
+            }
+            const size_t k_need = std::min<size_t>(hot_exps.size(), (size_t) (m_vram + m_ram));
+            if (k_need > 0) {
+                std::partial_sort(hot_exps.begin(), hot_exps.begin() + (ptrdiff_t) k_need, hot_exps.end(),
+                        [&](int32_t a, int32_t b) {
+                            if (freq[(size_t) a] != freq[(size_t) b]) return freq[(size_t) a] > freq[(size_t) b];
+                            return a < b;
+                        });
+            }
+            const size_t v_end = std::min<size_t>(hot_exps.size(), (size_t) m_vram);
+            for (size_t i = 0; i < v_end; ++i) {
+                const int32_t e = hot_exps[i];
+                bool was_hit = false;
+                const int32_t ws = g.cache.seed_slot_in_range(l.owner, e, warm_base, g.n_slots,
+                        (float) freq[(size_t) e], was_hit);
+                if (ws >= 0 && !was_hit) {
+                    for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                        ggml_tensor * bank = g.banks[ip];
+                        const size_t expert_size = bank->nb[2];
+                        ggml_backend_cuda_copy_d2d_async(backend, bank, (size_t) ws * expert_size,
+                                bank, (size_t) (bank_base + e) * expert_size, expert_size);
+                    }
+                    ++pp_seed_vram_cnt;
+                }
+            }
+            const size_t r_end = std::min<size_t>(hot_exps.size(), (size_t) (m_vram + m_ram));
+            if (m_ram > 0 && r_end > v_end) {
+                const size_t n_parts = g.banks.size();
+                auto is_ram_seed_prot = [&](int32_t s, int32_t key) {
+                    if (g.ram_slot_inflight[(size_t) s] > 0) return true;
+                    if (g.ram_slot_h2d_gen[(size_t) s] == nvme_layer_gen ||
+                            (nvme_layer_gen > 1 && g.ram_slot_h2d_gen[(size_t) s] == nvme_layer_gen - 1)) return true;
+                    if (key >= 0 && g.ram_cache.key_layer(key) == l.owner) return true;
+                    return false;
+                };
+                for (size_t i = v_end; i < r_end; ++i) {
+                    const int32_t e = hot_exps[i];
+                    bool was_hit = false;
+                    size_t ev = 0;
+                    const int32_t rs = g.ram_cache.admit_slot_protected(l.owner, e, T, false, false,
+                            is_ram_seed_prot, was_hit, ev);
+                    if (rs >= 0 && !was_hit) {
+                        g.ram_slot_inflight[(size_t) rs] = 0;
+                        g.ram_slot_is_pf[(size_t) rs] = 0;
+                        g.ram_slot_pending_vram[(size_t) rs] = -1;
+                        g.ram_slot_h2d_gen[(size_t) rs] = nvme_layer_gen;
+                        for (size_t ip = 0; ip < n_parts; ++ip) {
+                            if (!g.epack_enabled) {
+                                g.ram_head_pad[(size_t) rs * n_parts + ip] = 0;
+                            }
+                            ggml_tensor * bank = g.banks[ip];
+                            const size_t expert_size = bank->nb[2];
+                            ggml_backend_cuda_get_tensor_async_copy(backend, bank,
+                                    nvme_ram_slot_ptr(g, rs, ip),
+                                    (size_t) (bank_base + e) * expert_size, expert_size);
+                            pp_d2h_ram_bytes += expert_size;
+                        }
+                        d.copy_stream_pending = true;
+                        ++pp_seed_ram_cnt;
+                    }
+                }
+            }
+            if (g.cache.policy == llama_moe_cache_policy_detail::kind::classlru) {
+                g.cache.clock[(size_t) l.owner] += 1;
+                if (g.nvme_backed && pin_base < 0) {
+                    g.ram_cache.clock[(size_t) l.owner] += 1;
+                }
+            }
+        }
+
+        stream_last_il[bank_idx] = il;
+        stream_last_active[bank_idx] = std::move(active_mask);
+
+        // kick off next layer L+1 into the opposite VRAM bank before returning
+        const int32_t next_il = l.next_stream_il;
+        const bool next_is_streaming = (next_il >= 0 && (size_t) next_il < layers.size() &&
+                layers[(size_t) next_il].in_stream_graph);
+        if (next_is_streaming && use_double) {
+            pref_il = next_il;
+            pref_bank = bank_idx ^ 1;
+            // double-buf: layer il-1 already finished on stream 0 above, so the other bank is free
+            pref_bank_writable = true;
+            pref_active_known = false;
+            pref_next_e = 0;
+            pref_loaded.assign((size_t) ne, 0);
+            const int32_t next_owner = layers[(size_t) next_il].owner;
+            const int32_t next_pin = g.nvme_backed ? g.ram_pin_base[(size_t) next_owner] : -1;
+            if (g.nvme_backed && next_pin < 0) {
+                pref_use_slab = can_use_gguf_slab(g, next_il) && (T >= (int64_t) prefill_slab_min_t);
+                if (pref_use_slab) {
+                    build_prefill_slabs(g, next_il);
+                    ++pp_slab_layers;
+                }
+                // wake bg worker so NVMe + copy-stream H2D overlap with layer L MMQ and layer L+1 attn/router
+                ensure_bg_stream_thread();
+                bg_active_ready.store(false, std::memory_order_relaxed);
+                bg_cancel.store(false, std::memory_order_relaxed);
+                bg_job_start_us = ggml_time_us();
+                {
+                    std::lock_guard<std::mutex> lk(bg_mtx);
+                    bg_backend = backend;
+                    bg_group = &g;
+                    bg_job_done = false;
+                    bg_job_active = true;
+                }
+                bg_cv.notify_one();
+            } else {
+                pref_use_slab = false;
+                // pinned RAM or host-RAM model: queue full layer async H2D right away
+                pump_prefill_layer(backend, g, ne);
+            }
+        } else {
+            // last streaming layer in this ubatch; leave pref_il=-1 so finalize runs before decode
+            pref_il = -1;
+            if (g.nvme_backed && bounce_io_inflight_total > 0 && any_stream_ring_inflight()) {
+                if (nvme_ring.inflight() > 0) nvme_ring.submit(0);
+                if (stripe_enabled && stripe_ring.inflight() > 0) stripe_ring.submit(0);
+                while (bounce_io_inflight_total > 0 && any_stream_ring_inflight()) {
+                    reap_stream_cqes(nullptr, g, true);
+                }
+            }
+        }
+
+        const int64_t dt_cb = std::max<int64_t>(0, ggml_time_us() - t_cb0);
+        pp_cb_us += (uint64_t) dt_cb;
+        if (prefill_stream_debug) {
+            std::fprintf(stderr, "[pp_stream] L%02d T=%lld K=%lld bank=%d pin=%d active=%d/%d ovl=%.2fms fin=%.2fms cb=%.2fms next=%d\n",
+                    il, (long long) T, (long long) K, bank_idx, (int) (pin_base >= 0), n_active, ne,
+                    layer_ovl_us / 1000.0, layer_fin_us / 1000.0, dt_cb / 1000.0,
+                    next_is_streaming ? next_il : -1);
+        }
+        return true;
+#else
+        GGML_UNUSED(backend); GGML_UNUSED(il); GGML_UNUSED(src); GGML_UNUSED(dst);
+        GGML_UNUSED(selected); GGML_UNUSED(T); GGML_UNUSED(K);
+        return false;
+#endif
     }
 
     std::map<ggml_backend_buffer_type *, size_t> memory_breakdown() const {
@@ -1046,9 +4623,129 @@ struct llama_moe_cache::impl {
                 requested_size / 1048576.0, actual_size / 1048576.0);
         log("ubatch <= 8", stats_small);
         log("ubatch 9-32", stats_large);
+        if (spec_verify_calls > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: jt_spec_gate calls=%zu gated_misses=%zu kept_misses=%zu max_misses=%d spec_max_rank=%d rank_prio=%d auto_cm0=%zu auto_sar1=%zu zero_skip=%zu\n",
+                    spec_verify_calls, spec_gated_misses, spec_kept_misses, spec_cache_max_misses, spec_admit_max_rank, (int) spec_rank_priority,
+                    auto_spec_cm0_calls, auto_spec_sar1_calls, zero_skip_assigned);
+        }
+        if (rd_tail_gated_misses > 0 || rd_tail_hits_preserved > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: jt_rd_cache admit_max_rank=%d protect_edge=%d tail_hits_preserved=%zu tail_misses_gated=%zu\n",
+                    cache_admit_max_rank, cache_protect_edge_layers, rd_tail_hits_preserved, rd_tail_gated_misses);
+        }
+        if (la_prefetched > 0 || la_prefetch_max > 0 || jt_auto) {
+            const size_t tot_eval = la_prefetch_hits + la_prefetch_wasted;
+            const size_t tot_bytes = la_prefetch_bytes + la_ondemand_bytes;
+            LLAMA_LOG_INFO("llama_moe_cache: jt_lookahead max_prefetch=%d auto=%d prefetched=%zu hits=%zu wasted=%zu precision=%.1f%% prefetch_gib=%.3f ondemand_gib=%.3f overlap_byte_share=%.1f%% margin_tau=%.2f margin_skipped=%zu\n",
+                    la_manual_prefetch ? la_prefetch_max : -1, (int) jt_auto,
+                    la_prefetched, la_prefetch_hits, la_prefetch_wasted,
+                    tot_eval ? 100.0 * la_prefetch_hits / tot_eval : 0.0,
+                    la_prefetch_bytes / 1073741824.0,
+                    la_ondemand_bytes / 1073741824.0,
+                    tot_bytes ? 100.0 * la_prefetch_bytes / tot_bytes : 0.0,
+                    (double) la_margin_tau, la_margin_skipped);
+            if (jt_auto) {
+                const int32_t p1 = groups.empty() ? 0 : compute_dynamic_p_budget(groups[0], 1);
+                const int32_t p3 = groups.empty() ? 0 : compute_dynamic_p_budget(groups[0], 3);
+                const int32_t p7 = groups.empty() ? 0 : compute_dynamic_p_budget(groups[0], 7);
+                LLAMA_LOG_INFO("llama_moe_cache: jt_auto pcie=%.2f GB/s t_exp=%.1fus t_comp[1,3,7]=[%.0f,%.0f,%.0f]us p_budget[1,3,7]=[%d,%d,%d] la_toggles=%zu active=%zu/%zu hr=%.1f%% m_gate=%.2f\n",
+                        primary_pcie_gbps, primary_expert_dma_us,
+                        ewma_t_compute_us[1], ewma_t_compute_us[3], ewma_t_compute_us[7],
+                        p1, p3, p7, auto_la_toggles, auto_la_active_layers,
+                        auto_la_active_layers + auto_la_skipped_layers,
+                        100.0 * ewma_hr, ewma_m_gate);
+            }
+        }
+        if (nvme_enabled) {
+            const size_t pf_eval = nvme_pf_hits + nvme_pf_wasted;
+            const size_t tot_ram_or_ssd = nvme_t2_ram_hits + nvme_t3_ssd_fills + nvme_pf_hits;
+            LLAMA_LOG_INFO("llama_moe_cache: jt_nvme_3tier ram_gib=%.2f uring=%d direct=%d epack=%d t2_ram_hits=%zu t3_ssd_fills=%zu t3_ssd_gib=%.3f t2_hit_of_t1miss=%.1f%% nvme_pf_launched=%zu nvme_pf_hits=%zu nvme_pf_wasted=%zu nvme_pf_prec=%.1f%% nvme_rd_admit=%d nvme_rd_ram_kept=%zu nvme_rd_ssd_gated=%zu nvme_wait_s=%.3f t_ssd_exp=%.0fus pin_layers=%zu pin_gib=%.2f pin_hits=%zu preload_s=%.2f\n",
+                    nvme_ram_total_bytes / 1073741824.0,
+                    (int) nvme_was_uring, (int) nvme_was_direct, (int) nvme_was_epack,
+                    nvme_t2_ram_hits, nvme_t3_ssd_fills, nvme_t3_ssd_bytes / 1073741824.0,
+                    tot_ram_or_ssd ? 100.0 * (nvme_t2_ram_hits + nvme_pf_hits) / tot_ram_or_ssd : 0.0,
+                    nvme_pf_launched, nvme_pf_hits, nvme_pf_wasted,
+                    pf_eval ? 100.0 * nvme_pf_hits / pf_eval : 0.0,
+                    nvme_rd_admit_max_rank, nvme_rd_ram_hits_preserved, nvme_rd_ssd_misses_gated,
+                    nvme_wait_us_total / 1e6, nvme_expert_read_us,
+                    nvme_pin_layers_count, nvme_pin_bytes / 1073741824.0, nvme_t2_pin_hits,
+                    nvme_preload_us / 1e6);
+        }
+        if (pp_calls > 0) {
+            const double ssd_gib = pp_ssd_bytes / 1073741824.0;
+            const double h2d_gib = pp_h2d_bytes / 1073741824.0;
+            const double ssd_gbps = (pp_overlap_us + pp_finish_io_us) > 0
+                    ? (pp_ssd_bytes / 1e9) / ((pp_overlap_us + pp_finish_io_us) / 1e6) : 0.0;
+            LLAMA_LOG_INFO("llama_moe_cache: jt_prefill_stream calls=%llu tok_sum=%llu active_exp=%.1f%% (%.1f/%.0f) ssd_gib=%.3f h2d_gib=%.3f d2h_seed_mib=%.1f ovl_s=%.3f fin_io_s=%.3f pin_h2d_s=%.3f cb_s=%.3f eff_ssd_gbps=%.2f seed_vram=%llu seed_ram=%llu slab_layers=%llu fixed_buf=%d fixed_fd=%d\n",
+                    (unsigned long long) pp_calls, (unsigned long long) pp_tokens,
+                    pp_total_exps ? 100.0 * pp_active_exps / pp_total_exps : 0.0,
+                    (double) pp_active_exps / (double) pp_calls,
+                    (double) pp_total_exps / (double) pp_calls,
+                    ssd_gib, h2d_gib, pp_d2h_ram_bytes / 1048576.0,
+                    pp_overlap_us / 1e6, pp_finish_io_us / 1e6, pp_pinned_h2d_us / 1e6, pp_cb_us / 1e6,
+                    ssd_gbps, (unsigned long long) pp_seed_vram_cnt, (unsigned long long) pp_seed_ram_cnt,
+                    (unsigned long long) pp_slab_layers,
+                    (int) nvme_was_fixed_buf, (int) nvme_was_fixed_fd);
+            if (stripe_enabled || pp_ssd_bytes_d1 > 0) {
+                const double io_s = (pp_overlap_us + pp_finish_io_us) / 1e6;
+                const double d0_gbps = io_s > 0.0 ? (pp_ssd_bytes_d0 / 1e9) / io_s : 0.0;
+                const double d1_gbps = io_s > 0.0 ? (pp_ssd_bytes_d1 / 1e9) / io_s : 0.0;
+                LLAMA_LOG_INFO("llama_moe_cache: jt_nvme_stripe_stats ratio=%.3f d0_gib=%.3f (slabs=%llu, %.2f GB/s) d1_gib=%.3f (slabs=%llu, %.2f GB/s) combined_gbps=%.2f d1_fixed_buf=%d d1_fixed_fd=%d\n",
+                        (double) stripe_ratio,
+                        pp_ssd_bytes_d0 / 1073741824.0, (unsigned long long) pp_d0_slabs, d0_gbps,
+                        pp_ssd_bytes_d1 / 1073741824.0, (unsigned long long) pp_d1_slabs, d1_gbps,
+                        d0_gbps + d1_gbps, (int) stripe_was_fixed_buf, (int) stripe_was_fixed_fd);
+            }
+        }
+        if (prof_dec_calls > 0) {
+            const double nr = (double) std::max<uint64_t>(1, prof_dec_rounds);
+            std::fprintf(stderr,
+                "jt_prof_cache rounds=%llu calls=%llu | per_round_ms: gpu_plus_sync=%.2f inter_layer=%.2f cb_total=%.2f (nvme_wait_dec=%.2f nvme_wait_l45_59=%.2f cpu_plan_h2d=%.2f) | total_s: sync=%.2f nvme_dec=%.2f cpu_cb=%.2f | tk_zero=%.1f%% (%llu/%llu) uniq_active/layer=%.1f fills/layer=%.2f ssd_fills_dec=%llu\n",
+                (unsigned long long) prof_dec_rounds, (unsigned long long) prof_dec_calls,
+                (prof_dec_sync_us / 1000.0) / nr,
+                (prof_dec_inter_layer_us / 1000.0) / nr,
+                (prof_dec_cb_body_us / 1000.0) / nr,
+                (prof_dec_nvme_wait_us / 1000.0) / nr,
+                (prof_dec_nvme_wait_late_us / 1000.0) / nr,
+                ((prof_dec_cb_body_us > prof_dec_nvme_wait_us ? prof_dec_cb_body_us - prof_dec_nvme_wait_us : 0) / 1000.0) / nr,
+                prof_dec_sync_us / 1e6, prof_dec_nvme_wait_us / 1e6,
+                (prof_dec_cb_body_us > prof_dec_nvme_wait_us ? prof_dec_cb_body_us - prof_dec_nvme_wait_us : 0) / 1e6,
+                prof_dec_tk_total ? 100.0 * prof_dec_tk_zero / prof_dec_tk_total : 0.0,
+                (unsigned long long) prof_dec_tk_zero, (unsigned long long) prof_dec_tk_total,
+                (double) prof_dec_unique_active / (double) prof_dec_calls,
+                (double) prof_dec_t2_hits / (double) prof_dec_calls,
+                (unsigned long long) prof_dec_t3_fills);
+        }
         if (large_batch_skips || incompatible_layer_skips) {
             LLAMA_LOG_INFO("llama_moe_cache: skipped %zu large-batch and %zu ineligible layer accesses\n",
                     large_batch_skips, incompatible_layer_skips);
+        }
+        if (xray_enabled) {
+            std::fprintf(stderr, "=== JT_MOE_XRAY PER-RANK (k=0 highest -> k=%zu lowest router weight) ===\n",
+                    xray_rank_hits.size() - 1);
+            size_t tot_m = 0;
+            for (size_t k = 0; k < xray_rank_misses.size(); ++k) tot_m += xray_rank_misses[k];
+            for (size_t k = 0; k < xray_rank_hits.size(); ++k) {
+                size_t tot = xray_rank_hits[k] + xray_rank_misses[k];
+                if (!tot) continue;
+                std::fprintf(stderr, "  rank k=%zu: hits=%zu misses=%zu hit_rate=%.2f%% share_of_all_misses=%.2f%%\n",
+                        k, xray_rank_hits[k], xray_rank_misses[k],
+                        100.0 * xray_rank_hits[k] / tot,
+                        tot_m ? 100.0 * xray_rank_misses[k] / tot_m : 0.0);
+            }
+            std::fprintf(stderr, "=== JT_MOE_XRAY PER-LAYER (hit_rate & final resident slots) ===\n");
+            for (size_t il = 0; il < xray_layer_hits.size(); ++il) {
+                size_t tot = xray_layer_hits[il] + xray_layer_misses[il];
+                if (!tot) continue;
+                int32_t res_slots = 0;
+                const layer & ly = layers[il];
+                if (ly.group >= 0) {
+                    const auto & g = groups[ly.group];
+                    const int32_t * sm = g.cache.slot_map[ly.owner];
+                    for (int32_t e = 0; e < g.cache.n_expert; ++e) if (sm[e] >= 0) ++res_slots;
+                }
+                std::fprintf(stderr, "  L%02zu: hit_rate=%5.1f%% misses=%4zu resident_slots=%3d/%d\n",
+                        il, 100.0 * xray_layer_hits[il] / tot, xray_layer_misses[il], res_slots, n_expert);
+            }
         }
     }
 };
@@ -1065,8 +4762,20 @@ bool llama_moe_cache::requires_token_geometry_maps() const { return pimpl->requi
 ggml_tensor * llama_moe_cache::get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const { return pimpl->get_slot_map(il, n_tokens, n_expert_used); }
 llama_moe_cache::cpu_share_maps llama_moe_cache::get_cpu_share_maps(int32_t il, int64_t n_tokens, int64_t n_expert_used) const { return pimpl->get_cpu_share_maps(il, n_tokens, n_expert_used); }
 void llama_moe_cache::begin_compute(bool track_single_token_decode) { pimpl->begin_compute(track_single_token_decode); }
+void llama_moe_cache::set_spec_verify(bool active) { pimpl->set_spec_verify(active); }
+bool llama_moe_cache::lookahead_enabled() const { return pimpl->lookahead_enabled(); }
+bool llama_moe_cache::lookahead_graph_active() const { return pimpl->lookahead_graph_active(); }
+bool llama_moe_cache::can_lookahead(int32_t il, int32_t next_il) const { return pimpl->can_lookahead(il, next_il); }
+int32_t llama_moe_cache::lookahead_topk(int32_t n_expert_used) const { return pimpl->lookahead_topk(n_expert_used); }
+void llama_moe_cache::set_lookahead(int32_t il, ggml_tensor * la_scores, int32_t n_expert_la) { pimpl->set_lookahead(il, la_scores, n_expert_la); }
+void llama_moe_cache::clear_lookahead() { pimpl->clear_lookahead(); }
 void llama_moe_cache::periodic_tg_token_complete() { pimpl->periodic_tg_token_complete(); }
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * t) const { return pimpl->get_experts(t); }
+bool llama_moe_cache::prefill_stream_eligible(int32_t il, int64_t n_tokens) const { return pimpl->prefill_stream_eligible(il, n_tokens); }
+ggml_tensor * llama_moe_cache::get_stream_experts(int32_t il, const ggml_tensor * t, int64_t n_tokens) const { return pimpl->get_stream_experts(il, t, n_tokens); }
+void llama_moe_cache::mark_layer_stream_mode(int32_t il, bool streaming) { pimpl->mark_layer_stream_mode(il, streaming); }
+int32_t llama_moe_cache::prefill_chunk_size() const { return pimpl->prefill_chunk_size(); }
+ggml_tensor * llama_moe_cache::get_router_bias(int32_t il, int64_t n_tokens) const { return pimpl->get_router_bias(il, n_tokens); }
 bool llama_moe_cache::copy(ggml_backend * backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph,
         ggml_backend_sched_copy_phase phase) { return pimpl->copy(backend, src, dst, graph, phase); }
 size_t llama_moe_cache::copy_expert_range(ggml_backend * backend, const ggml_tensor * src, ggml_tensor * dst,
