@@ -46,6 +46,7 @@ There are more — honestly just `git grep JT_ src/ common/ ggml/` if you want t
 
 - [`scripts/jt-epack.py`](scripts/jt-epack.py) — repacks MoE expert tensors from GGUF shard(s) into a single contiguous `JTEPK001` `.epack` sidecar for 1-SQE `io_uring` decode (`--dry-run` to inspect sizes first).
 - [`scripts/jt-stripe.py`](scripts/jt-stripe.py) — stages tail `1 MiB` GGUF slabs onto a second drive (`JTSTRP01`) for dual-drive prefill striping.
+- [`scripts/jt-dvfsd.py`](scripts/jt-dvfsd.py) + [`scripts/install-jt-dvfsd.sh`](scripts/install-jt-dvfsd.sh) — optional background systemd GPU DVFS daemon supporting both AMD `amdgpu` sysfs and NVIDIA `nvidia-smi` (`sudo bash scripts/install-jt-dvfsd.sh`).
 
 ## Upstream & License
 
