@@ -4,9 +4,10 @@ jt-dvfsd — lightweight background GPU DVFS daemon for local LLM inference.
 
 Auto-detects NVIDIA (nvidia-smi) or AMD (amdgpu sysfs):
   - NVIDIA: ceiling-only SM clock caps (`-lgc min,cap`), auto clocks when idle.
-  - AMD RDNA3: caps core clock on sustained VRAM-resident decode while leaving
-    idle and CPU/RAM-offloaded MoE regimes in `auto` DPM so low-power sleep states
-    still engage during host/PCIe waits.
+  - AMD RDNA3: multi-state ceiling-only DPM masks (`pp_dpm_sclk` / `pp_dpm_mclk`
+    keeping state 0 enabled) on sustained decode (both VRAM-resident and
+    CPU/RAM-offloaded MoE) so top over-boost is stripped while hardware deep-sleep
+    states remain active during host/PCIe waits; auto DPM when idle.
 
 Usage:
   sudo python3 scripts/jt-dvfsd.py
@@ -54,8 +55,10 @@ class Config:
     nv_vram_cap_mhz: int = 2100
     nv_offload_cap_mhz: int = 900
     amd_card: str = ""                 # empty = auto-pick largest-VRAM amdgpu card
-    amd_sclk_low_idx: str = "1"        # e.g. 500 MHz index on RDNA3
-    amd_mclk_idx: str = "3"            # 3 = full mem clock, 2 = lower-power step
+    amd_sclk_mask: str = ""            # empty = auto ceiling mask (e.g. "0 1" on RDNA3)
+    amd_mclk_mask: str = ""            # empty = auto ceiling mask (e.g. "0 1 2" on RDNA3)
+    amd_offload_sclk_mask: str = ""    # empty = same as amd_sclk_mask; "auto" = auto DPM
+    amd_offload_mclk_mask: str = ""    # empty = same as amd_mclk_mask; "auto" = auto DPM
     dry_run: bool = False
 
 
@@ -140,6 +143,44 @@ class AmdSysfsBackend:
         self.cfg = cfg
         self.dev_path = self._find_amd_card(cfg.amd_card)
         self.hwmon_path = self._find_hwmon(self.dev_path)
+        def_sclk = self._default_ceiling_mask(os.path.join(self.dev_path, "pp_dpm_sclk"), min_max_idx=2)
+        def_mclk = self._default_ceiling_mask(os.path.join(self.dev_path, "pp_dpm_mclk"), min_max_idx=3)
+        self.vram_sclk = self._resolve_mask(cfg.amd_sclk_mask, def_sclk)
+        self.vram_mclk = self._resolve_mask(cfg.amd_mclk_mask, def_mclk)
+        self.offload_sclk = self._resolve_mask(cfg.amd_offload_sclk_mask, self.vram_sclk)
+        self.offload_mclk = self._resolve_mask(cfg.amd_offload_mclk_mask, self.vram_mclk)
+
+    @staticmethod
+    def _parse_max_dpm_index(text: str) -> int:
+        max_idx = -1
+        for line in text.splitlines():
+            if ":" not in line:
+                continue
+            head = line.split(":", 1)[0].strip()
+            if head.isdigit():
+                max_idx = max(max_idx, int(head))
+        return max_idx
+
+    @classmethod
+    def _default_ceiling_mask(cls, path: str, min_max_idx: int) -> str:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                max_idx = cls._parse_max_dpm_index(f.read())
+        except Exception:
+            return ""
+        if max_idx < 0:
+            return ""
+        cap_idx = (max_idx - 1) if max_idx >= min_max_idx else max_idx
+        return " ".join(str(i) for i in range(cap_idx + 1))
+
+    @staticmethod
+    def _resolve_mask(explicit: str, fallback: str) -> str:
+        val = explicit.strip()
+        if not val:
+            return fallback
+        if val.lower() in ("auto", "none"):
+            return ""
+        return val
 
     @staticmethod
     def _find_amd_card(explicit_card: str) -> str:
@@ -203,14 +244,26 @@ class AmdSysfsBackend:
 
     def apply(self, regime: Regime) -> str:
         dpm = os.path.join(self.dev_path, "power_dpm_force_performance_level")
+        if regime == Regime.IDLE:
+            self._write(dpm, "auto")
+            return "auto DPM"
+
         if regime == Regime.VRAM_RESIDENT:
-            self._write(dpm, "manual")
-            self._write(os.path.join(self.dev_path, "pp_dpm_sclk"), self.cfg.amd_sclk_low_idx)
-            self._write(os.path.join(self.dev_path, "pp_dpm_mclk"), self.cfg.amd_mclk_idx)
-            return f"manual low-sclk (sclk={self.cfg.amd_sclk_low_idx}, mclk={self.cfg.amd_mclk_idx})"
-        # leave IDLE and offloaded MoE on auto DPM so hardware deep-sleep states still kick in during CPU stalls
-        self._write(dpm, "auto")
-        return "auto DPM"
+            sclk, mclk = self.vram_sclk, self.vram_mclk
+        else:
+            sclk, mclk = self.offload_sclk, self.offload_mclk
+
+        if not sclk and not mclk:
+            self._write(dpm, "auto")
+            return "auto DPM"
+
+        # multi-state masks (including state 0) cap upper boost while keeping hardware sleep intact
+        self._write(dpm, "manual")
+        if sclk:
+            self._write(os.path.join(self.dev_path, "pp_dpm_sclk"), sclk)
+        if mclk:
+            self._write(os.path.join(self.dev_path, "pp_dpm_mclk"), mclk)
+        return f"ceiling-only (sclk=[{sclk or 'auto'}], mclk=[{mclk or 'auto'}])"
 
     def restore(self) -> None:
         self._write(os.path.join(self.dev_path, "power_dpm_force_performance_level"), "auto")
@@ -237,6 +290,16 @@ def run_self_test() -> None:
     assert clf.update(Telemetry(2.0, 20000.0, 24576.0, 25.0)) is None
     assert clf.update(Telemetry(1.0, 20000.0, 24576.0, 22.0)) == Regime.IDLE
 
+    # Verify AMD DPM table parser handles both sleep ("S:") and active ("0:") tables
+    idle_sclk = "S: 17Mhz *\n1: 500Mhz \n2: 2526Mhz \n"
+    active_sclk = "0: 500Mhz \n1: 2526Mhz *\n2: 3100Mhz \n"
+    mclk_tbl = "0: 96Mhz *\n1: 456Mhz \n2: 772Mhz \n3: 1249Mhz \n"
+    assert AmdSysfsBackend._parse_max_dpm_index(idle_sclk) == 2
+    assert AmdSysfsBackend._parse_max_dpm_index(active_sclk) == 2
+    assert AmdSysfsBackend._parse_max_dpm_index(mclk_tbl) == 3
+    assert AmdSysfsBackend._resolve_mask("auto", "0 1") == ""
+    assert AmdSysfsBackend._resolve_mask("", "0 1 2") == "0 1 2"
+
     print("PASS: jt-dvfsd self-test passed.")
 
 
@@ -247,8 +310,10 @@ def main() -> None:
     parser.add_argument("--nv-vram-cap", type=int, default=2100, help="NVIDIA VRAM-resident SM cap (MHz)")
     parser.add_argument("--nv-offload-cap", type=int, default=900, help="NVIDIA offloaded MoE SM cap (MHz)")
     parser.add_argument("--amd-card", default="", help="Explicit DRM card (e.g. card1); default auto-picks largest VRAM")
-    parser.add_argument("--amd-sclk", default="1", help="AMD pp_dpm_sclk index for VRAM-resident decode (default: 1)")
-    parser.add_argument("--amd-mclk", default="3", help="AMD pp_dpm_mclk index for VRAM-resident decode (default: 3)")
+    parser.add_argument("--amd-sclk", default="", help="AMD pp_dpm_sclk mask for VRAM-resident decode (default: auto ceiling, e.g. '0 1')")
+    parser.add_argument("--amd-mclk", default="", help="AMD pp_dpm_mclk mask for VRAM-resident decode (default: auto ceiling, e.g. '0 1 2')")
+    parser.add_argument("--amd-offload-sclk", default="", help="AMD pp_dpm_sclk mask for offloaded MoE (default: same as --amd-sclk; 'auto' for auto DPM)")
+    parser.add_argument("--amd-offload-mclk", default="", help="AMD pp_dpm_mclk mask for offloaded MoE (default: same as --amd-mclk; 'auto' for auto DPM)")
     parser.add_argument("--dry-run", action="store_true", help="Log regime transitions without writing clocks")
     parser.add_argument("--self-test", action="store_true", help="Run state-machine self-test and exit")
     args = parser.parse_args()
@@ -262,8 +327,10 @@ def main() -> None:
         nv_vram_cap_mhz=args.nv_vram_cap,
         nv_offload_cap_mhz=args.nv_offload_cap,
         amd_card=args.amd_card,
-        amd_sclk_low_idx=args.amd_sclk,
-        amd_mclk_idx=args.amd_mclk,
+        amd_sclk_mask=args.amd_sclk,
+        amd_mclk_mask=args.amd_mclk,
+        amd_offload_sclk_mask=args.amd_offload_sclk,
+        amd_offload_mclk_mask=args.amd_offload_mclk,
         dry_run=args.dry_run,
     )
 
@@ -272,7 +339,11 @@ def main() -> None:
         bname = "NVIDIA (nvidia-smi)"
     else:
         backend = AmdSysfsBackend(cfg)
-        bname = f"AMD sysfs ({backend.dev_path})"
+        bname = (
+            f"AMD sysfs ({backend.dev_path}, "
+            f"vram=[{backend.vram_sclk or 'auto'}|{backend.vram_mclk or 'auto'}], "
+            f"offload=[{backend.offload_sclk or 'auto'}|{backend.offload_mclk or 'auto'}])"
+        )
 
     clf = RegimeClassifier(cfg)
     running = True
