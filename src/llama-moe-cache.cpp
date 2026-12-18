@@ -547,6 +547,7 @@ struct llama_moe_cache::impl {
     uint64_t pp_d0_slabs          = 0;
     uint64_t pp_d1_slabs          = 0;
     bool     prefill_stream_enabled = true;
+    int32_t  prefill_stream_min_tokens = -1; // -1 = auto (512 when streaming bank would evict >=33% of cache)
     int32_t  prefill_chunk = 256;
     int32_t  prefill_seed_vram_cfg = 16;
     int32_t  prefill_seed_ram_cfg = 24;
@@ -939,6 +940,9 @@ struct llama_moe_cache::impl {
         }
         if (const char * env_ps = std::getenv("JT_PREFILL_STREAM")) {
             prefill_stream_enabled = std::atoi(env_ps) != 0;
+        }
+        if (const char * env_pmt = std::getenv("JT_PREFILL_STREAM_MIN_TOKENS")) {
+            prefill_stream_min_tokens = std::atoi(env_pmt);
         }
         if (const char * env_pc = std::getenv("JT_PREFILL_CHUNK")) {
             int c = std::atoi(env_pc);
@@ -1783,10 +1787,10 @@ struct llama_moe_cache::impl {
         if (prefill_stream_enabled) {
             for (const group & g : groups) {
                 if (!g.stream_eligible) continue;
-                LLAMA_LOG_INFO("llama_moe_cache: jt_prefill_stream enabled=1 double_buf=%d bank_slots=%d warm_slots=%d chunk=%d seed_vram=%d seed_ram=%d nvme=%d fixed=%d gguf_slab=%d slab_mib=%d qd=%d\n",
+                LLAMA_LOG_INFO("llama_moe_cache: jt_prefill_stream enabled=1 double_buf=%d bank_slots=%d warm_slots=%d min_t=%d chunk=%d seed_vram=%d seed_ram=%d nvme=%d fixed=%d gguf_slab=%d slab_mib=%d qd=%d\n",
                         (int) g.stream_double_buf, g.stream_reserved_slots, g.stream_warm_slots,
-                        prefill_chunk, prefill_seed_vram_cfg, prefill_seed_ram_cfg, (int) g.nvme_backed,
-                        (int) nvme_uring_fixed, (int) prefill_gguf_slab_enabled, prefill_slab_mib, prefill_qd);
+                        stream_min_tokens_for(g), prefill_chunk, prefill_seed_vram_cfg, prefill_seed_ram_cfg,
+                        (int) g.nvme_backed, (int) nvme_uring_fixed, (int) prefill_gguf_slab_enabled, prefill_slab_mib, prefill_qd);
             }
         }
         if (cache_router_bias_enabled) {
@@ -1832,10 +1836,40 @@ struct llama_moe_cache::impl {
 
     bool requires_token_geometry_maps() const { return token_geometry_maps; }
 
+    int32_t stream_min_tokens_for(const group & g) const {
+        if (prefill_stream_min_tokens >= 0) {
+            return std::max<int32_t>(max_batch + 1, prefill_stream_min_tokens);
+        }
+        // protect caches where borrowing a streaming bank would evict >=33% of warm decode slots
+        if (g.stream_reserved_slots > 0 && g.stream_reserved_slots * 3 >= g.n_slots) {
+            return 512;
+        }
+        return max_batch + 1;
+    }
+
+    int32_t clamp_ubatch_tokens(int32_t n_tokens) const {
+        if (n_tokens <= max_batch || !prefill_stream_enabled) {
+            return n_tokens;
+        }
+        int32_t min_t = max_batch + 1;
+        bool any_stream_group = false;
+        for (const group & g : groups) {
+            if (!g.stream_eligible) continue;
+            any_stream_group = true;
+            min_t = std::max(min_t, stream_min_tokens_for(g));
+        }
+        if (any_stream_group && n_tokens < min_t) {
+            return max_batch;
+        }
+        return n_tokens;
+    }
+
     bool prefill_stream_eligible(int32_t il, int64_t n_tokens) const {
         if (!prefill_stream_enabled || n_tokens <= max_batch) return false;
         if (il < 0 || (size_t) il >= layers.size() || layers[il].group < 0) return false;
-        return groups[layers[il].group].stream_eligible;
+        const group & g = groups[layers[il].group];
+        if (!g.stream_eligible) return false;
+        return n_tokens >= stream_min_tokens_for(g);
     }
 
     ggml_tensor * get_stream_experts(int32_t il, const ggml_tensor * t, int64_t n_tokens) const {
@@ -1904,7 +1938,7 @@ struct llama_moe_cache::impl {
             return nullptr;
         }
         if (n_tokens > max_batch) {
-            if (g.stream_eligible && n_expert_used > 0) {
+            if (prefill_stream_eligible(il, n_tokens) && n_expert_used > 0) {
                 return l.slot_map;
             }
             ++large_batch_skips;
@@ -4775,6 +4809,7 @@ void llama_moe_cache::clear_lookahead() { pimpl->clear_lookahead(); }
 void llama_moe_cache::periodic_tg_token_complete() { pimpl->periodic_tg_token_complete(); }
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * t) const { return pimpl->get_experts(t); }
 bool llama_moe_cache::prefill_stream_eligible(int32_t il, int64_t n_tokens) const { return pimpl->prefill_stream_eligible(il, n_tokens); }
+int32_t llama_moe_cache::clamp_ubatch_tokens(int32_t n_tokens) const { return pimpl->clamp_ubatch_tokens(n_tokens); }
 ggml_tensor * llama_moe_cache::get_stream_experts(int32_t il, const ggml_tensor * t, int64_t n_tokens) const { return pimpl->get_stream_experts(il, t, n_tokens); }
 void llama_moe_cache::mark_layer_stream_mode(int32_t il, bool streaming) { pimpl->mark_layer_stream_mode(il, streaming); }
 int32_t llama_moe_cache::prefill_chunk_size() const { return pimpl->prefill_chunk_size(); }

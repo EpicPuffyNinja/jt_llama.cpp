@@ -9234,6 +9234,9 @@ static int llama_decode_internal(
         auto tim1 = ggml_time_us();
 #endif
         uint32_t n_tokens = std::min(n_ubatch, n_tokens_all - cur_token);
+        if (lctx.moe_cache && cparams.causal_attn && n_tokens > 32) {
+            n_tokens = (uint32_t) lctx.moe_cache->clamp_ubatch_tokens((int32_t) n_tokens);
+        }
         if (model.arch == LLM_ARCH_INKLING2_LOOP && n_tokens > 1) {
             const int first_count = batch_all.n_seq_id ? batch_all.n_seq_id[cur_token] : 1;
             uint32_t grouped = 1;

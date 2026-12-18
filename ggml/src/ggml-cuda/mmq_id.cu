@@ -1,5 +1,6 @@
 #include "mmq_id_common.cuh"
 #include "mmq_id.cuh"
+#include "mmq-id-wmma-rdna3.cuh"
 #include "quantize_id.cuh"
 #include "quantize.cuh"
 #include "nvfp4.cuh"
@@ -581,6 +582,15 @@ void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
     //printf("ne02 = %ld, s02 = %ld, s12 = %ld, s2 = %ld\n", ne02, s02, s12, s2);
     //printf("ne03 = %ld, s03 = %ld, s13 = %ld, s3 = %ld\n", ne03, s03, s13, s3);
 
+#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
+    static const bool use_wmma_id = []() {
+        const char * e = std::getenv("JT_MMQ_ID_WMMA");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    if (use_wmma_id && jt_mmq_id_rdna3::try_launch(args, cc, stream)) {
+        return;
+    }
+#endif
     ggml_cuda_mul_mat_q_switch_type_id(ctx, args, stream);
 }
 
