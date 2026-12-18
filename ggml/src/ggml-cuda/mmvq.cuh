@@ -14,6 +14,9 @@
 #define MMVQ_MAX_NCOLS_PASCAL 12
 
 static inline int ggml_cuda_mmvq_max_batch_size(int cc) {
+    if (cc >= CC_RDNA3) {
+        return 6;
+    }
     return cc == CC_PASCAL && ggml_cuda_highest_compiled_arch(cc) == CC_PASCAL ? MMVQ_MAX_BATCH_SIZE_PASCAL : MMVQ_MAX_BATCH_SIZE;
 }
 

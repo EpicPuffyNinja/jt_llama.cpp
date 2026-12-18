@@ -2698,8 +2698,9 @@ bool llama_kv_cache::per_step_alloc_replay(const llama_model & model, int max_to
             return false; // multi-device split recurrent states use standard path
         }
         auto buft = ggml_backend_buffer_get_type(s_l[il]->buffer);
-        if (buft == nullptr || ggml_backend_buft_is_host(buft) ||
-                std::strncmp(ggml_backend_buft_name(buft), "CUDA", 4) != 0) {
+        const char * bname = buft ? ggml_backend_buft_name(buft) : nullptr;
+        if (buft == nullptr || ggml_backend_buft_is_host(buft) || bname == nullptr ||
+                (std::strncmp(bname, "CUDA", 4) != 0 && std::strncmp(bname, "ROCm", 4) != 0)) {
             return false;
         }
         if (gpu_buft == nullptr) {
@@ -9233,6 +9234,9 @@ static int llama_decode_internal(
         auto tim1 = ggml_time_us();
 #endif
         uint32_t n_tokens = std::min(n_ubatch, n_tokens_all - cur_token);
+        if (lctx.moe_cache && cparams.causal_attn && n_tokens > 32) {
+            n_tokens = (uint32_t) lctx.moe_cache->clamp_ubatch_tokens((int32_t) n_tokens);
+        }
         if (model.arch == LLM_ARCH_INKLING2_LOOP && n_tokens > 1) {
             const int first_count = batch_all.n_seq_id ? batch_all.n_seq_id[cur_token] : 1;
             uint32_t grouped = 1;

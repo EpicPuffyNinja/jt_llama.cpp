@@ -8,6 +8,12 @@
 #pragma once
 
 #include "common.cuh"
+#if defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__) && defined(RDNA3)
+#define AMD_WMMA_MMQ_AVAILABLE
+#ifndef INT8_MMA_AVAILABLE
+#define INT8_MMA_AVAILABLE
+#endif
+#endif
 #include "vecdotq.cuh"
 #include "mma.cuh"
 #include "iqk_cuda_common.h"
@@ -159,12 +165,18 @@ static constexpr int get_mmq_x_max_host(const int cc) {
     // the host already capped at MMQ_DP4A_MAX_BATCH_SIZE so cuBLAS handles
     // larger batches. Either way the bound on Volta is the same, so collapse
     // the two paths and document the constraint.
-    return int8_mma_available(cc) ? 128 :
+    if (cc >= CC_RDNA3) {
+        // Keep mmq_x <= 64 on RDNA3 so sum[] stays within 32 floats/lane without VGPR spills.
+        return 64;
+    }
+    return mmq_int8_mma_available(cc) ? 128 :
         cc >= CC_VOLTA && cc < CC_OFFSET_AMD ? MMQ_DP4A_MAX_BATCH_SIZE : 64;
 }
 
 static constexpr __device__ int get_mmq_x_max_device() {
-#ifdef INT8_MMA_AVAILABLE
+#ifdef AMD_WMMA_MMQ_AVAILABLE
+    return 64;
+#elif defined(INT8_MMA_AVAILABLE)
     return 128;
 #else // INT8_MMA_AVAILABLE
 
@@ -371,10 +383,17 @@ static constexpr __host__ __device__ int mmq_get_mma_tile_x_k(ggml_type type) {
 #define MMQ_TILE_Y_K (WARP_SIZE + WARP_SIZE/QI8_1)
 
 static int mmq_get_granularity_host(const int mmq_x, const int cc) {
+    if (cc >= CC_RDNA3) {
+        return mmq_x >= 48 ? 32 : 16;
+    }
     return int8_mma_available(cc) && mmq_x >= 48 ? 16 : 8;
 }
 
-#ifdef INT8_MMA_AVAILABLE
+#ifdef AMD_WMMA_MMQ_AVAILABLE
+static constexpr __device__ int mmq_get_granularity_device(const int mmq_x) {
+    return mmq_x >= 48 ? 32 : 16;
+}
+#elif defined(INT8_MMA_AVAILABLE)
 static constexpr __device__ int mmq_get_granularity_device(const int mmq_x) {
     return mmq_x >= 48 ? 16 : 8;
 }
@@ -382,7 +401,7 @@ static constexpr __device__ int mmq_get_granularity_device(const int mmq_x) {
 static constexpr __device__ int mmq_get_granularity_device(const int /* mmq_x */) {
     return 8;
 }
-#endif // INT8_MMA_AVAILABLE
+#endif // AMD_WMMA_MMQ_AVAILABLE / INT8_MMA_AVAILABLE
 
 // ------------------------------------------------------------
 
@@ -937,7 +956,69 @@ static __device__ __forceinline__ void vec_dot_q8_0_q8_1_dp4a(
 template <int mmq_x, int mmq_y, int nwarps, mmq_q8_1_ds_layout ds_layout>
 static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int & k00) {
+#ifdef AMD_WMMA_MMQ_AVAILABLE
+    typedef rdna3_wmma_A_I16K8 mma_A;
+    typedef rdna3_wmma_B_J16K8 mma_B;
+    typedef rdna3_wmma_C_I16J16 mma_C;
 
+    constexpr int ntx = (mmq_x >= 48) ? 2 : 1;
+    constexpr int rows_per_warp = ntx * mma_C::I;
+    y += (threadIdx.y % ntx) * (mma_B::J * MMQ_TILE_Y_K);
+
+    const int   * x_qs = (const int   *) x;
+    const float * x_df = (const float *) x_qs + 2*WARP_SIZE;
+    const int   * y_qs = (const int   *) y + 4;
+    const float * y_df = (const float *) y;
+    const half2 * y_ds = (const half2 *) y;
+
+    mma_A A[ntx];
+    float dA[ntx][mma_C::ne];
+    const int i0 = (threadIdx.y / ntx) * rows_per_warp;
+
+#pragma unroll
+    for (int k01 = 0; k01 < WARP_SIZE; k01 += QI8_0) {
+        const int k0 = k00 + k01;
+        mma_B B;
+        B.load(y_qs + k01, MMQ_TILE_Y_K);
+        const int j_first = mma_C::get_j();
+        float dB = (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4)
+            ? y_df[j_first * MMQ_TILE_Y_K + k01/QI8_1]
+            : __low2float(y_ds[j_first * MMQ_TILE_Y_K + k01/QI8_1]);
+
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            A[n].load(x_qs + (i0 + n*mma_A::I)*MMQ_MMA_TILE_X_K_Q8_0 + k0, MMQ_MMA_TILE_X_K_Q8_0);
+#pragma unroll
+            for (int l = 0; l < mma_C::ne; ++l) {
+                const int i = i0 + n*mma_A::I + mma_C::get_i(l);
+                dA[n][l] = x_df[i*MMQ_MMA_TILE_X_K_Q8_0 + k0/QI8_0];
+            }
+            mma_C C;
+            C.mma_K8(A[n], B);
+#pragma unroll
+            for (int l = 0; l < mma_C::ne; ++l) {
+                sum[n*mma_C::ne + l] += C.x[l] * dA[n][l] * dB;
+            }
+        }
+#pragma unroll
+        for (int j0 = ntx*mma_C::J; j0 < mmq_x; j0 += ntx*mma_C::J) {
+            B.load(y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
+            const int j = j0 + mma_C::get_j();
+            dB = (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4)
+                ? y_df[j*MMQ_TILE_Y_K + k01/QI8_1]
+                : __low2float(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                mma_C C;
+                C.mma_K8(A[n], B);
+#pragma unroll
+                for (int l = 0; l < mma_C::ne; ++l) {
+                    sum[(j0/mma_C::J + n)*mma_C::ne + l] += C.x[l] * dA[n][l] * dB;
+                }
+            }
+        }
+    }
+#else
     typedef mma_int_A_I16K8 mma_A;
     typedef mma_int_B_J8K8  mma_B;
     typedef mma_int_C_I16J8 mma_C;
@@ -1012,6 +1093,7 @@ static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(
             }
         }
     }
+#endif // AMD_WMMA_MMQ_AVAILABLE
 }
 
 template <int mmq_x, int mmq_y, int nwarps>
@@ -1047,7 +1129,63 @@ static __device__ __forceinline__ void vec_dot_q8_1_q8_1_dp4a(
 template <int mmq_x, int mmq_y, int nwarps>
 static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int & k00) {
+#ifdef AMD_WMMA_MMQ_AVAILABLE
+    typedef rdna3_wmma_A_I16K8 mma_A;
+    typedef rdna3_wmma_B_J16K8 mma_B;
+    typedef rdna3_wmma_C_I16J16 mma_C;
 
+    constexpr int ntx = (mmq_x >= 48) ? 2 : 1;
+    constexpr int rows_per_warp = ntx * mma_C::I;
+    y += (threadIdx.y % ntx) * (mma_B::J * MMQ_TILE_Y_K);
+
+    const int   * x_qs = (const int   *) x;
+    const half2 * x_dm = (const half2 *) x_qs + 2*WARP_SIZE;
+    const int   * y_qs = (const int   *) y + 4;
+    const half2 * y_dm = (const half2 *) y;
+
+    mma_A  A[ntx][WARP_SIZE/QI8_1];
+    float2 dmA[ntx][mma_C::ne][WARP_SIZE/QI8_1];
+    const int i0 = (threadIdx.y / ntx) * rows_per_warp;
+
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int k01 = 0; k01 < WARP_SIZE; k01 += QI8_1) {
+            const int k0 = k00 + k01;
+            A[n][k01/QI8_1].load(x_qs + (i0 + n*mma_A::I)*MMQ_MMA_TILE_X_K_Q8_1 + k0, MMQ_MMA_TILE_X_K_Q8_1);
+        }
+#pragma unroll
+        for (int l = 0; l < mma_C::ne; ++l) {
+            const int i = i0 + n*mma_A::I + mma_C::get_i(l);
+#pragma unroll
+            for (int k01 = 0; k01 < WARP_SIZE; k01 += QI8_1) {
+                const int k0 = k00 + k01;
+                dmA[n][l][k01/QI8_1] = __half22float2(x_dm[i*MMQ_MMA_TILE_X_K_Q8_1 + k0/QI8_1]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j0 = 0; j0 < mmq_x; j0 += ntx*mma_C::J) {
+        const int j = j0 + mma_C::get_j();
+#pragma unroll
+        for (int k01 = 0; k01 < WARP_SIZE; k01 += QI8_1) {
+            mma_B B;
+            B.load(y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
+            const float2 dsB = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                mma_C C;
+                C.mma_K8(A[n][k01/QI8_1], B);
+#pragma unroll
+                for (int l = 0; l < mma_C::ne; ++l) {
+                    sum[(j0/mma_C::J + n)*mma_C::ne + l] += dmA[n][l][k01/QI8_1].x * dsB.x * C.x[l];
+                    sum[(j0/mma_C::J + n)*mma_C::ne + l] += dmA[n][l][k01/QI8_1].y * dsB.y;
+                }
+            }
+        }
+    }
+#else
     typedef mma_int_A_I16K8 mma_A;
     typedef mma_int_B_J8K8  mma_B;
     typedef mma_int_C_I16J8 mma_C;
@@ -1119,6 +1257,7 @@ static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(
             }
         }
     }
+#endif // AMD_WMMA_MMQ_AVAILABLE
 }
 
 template <int mmq_x, int mmq_y, int nwarps>
@@ -1156,7 +1295,62 @@ static __device__ __forceinline__ void vec_dot_q8_0_16_q8_1_dp4a(
 template <int mmq_x, int mmq_y, int nwarps>
 static __device__ __forceinline__ void vec_dot_q8_0_16_q8_1_mma(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int & k00) {
-#ifdef INT8_MMA_AVAILABLE
+#ifdef AMD_WMMA_MMQ_AVAILABLE
+    typedef rdna3_wmma_A_I16K4 mma_A;
+    typedef rdna3_wmma_B_J16K4 mma_B;
+    typedef rdna3_wmma_C_I16J16 mma_C;
+
+    constexpr int ntx = (mmq_x >= 48) ? 2 : 1;
+    constexpr int rows_per_warp = ntx * mma_C::I;
+    y += (threadIdx.y % ntx) * (mma_B::J * MMQ_TILE_Y_K);
+
+    const int   * x_qs = (const int   *) x;
+    const float * x_df = (const float *) x_qs + WARP_SIZE*2;
+    const int   * y_qs = (const int   *) y + 4;
+    const float * y_df = (const float *) y;
+    const int i0 = (threadIdx.y / ntx) * rows_per_warp;
+
+    mma_A A[ntx][8];
+    float dA[ntx][mma_C::ne][8];
+
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int k01 = 0; k01 < WARP_SIZE; k01 += 4) {
+            A[n][k01/4].load(x_qs + (i0 + n*mma_A::I)*MMQ_MMA_TILE_X_K_Q3_K + k00 + k01, MMQ_MMA_TILE_X_K_Q3_K);
+        }
+#pragma unroll
+        for (int l = 0; l < mma_C::ne; ++l) {
+            const int i = i0 + n*mma_C::I + mma_C::get_i(l);
+#pragma unroll
+            for (int k01 = 0; k01 < WARP_SIZE; k01 += 4) {
+                dA[n][l][k01/4] = x_df[i*MMQ_MMA_TILE_X_K_Q3_K + (k00 + k01)/4];
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j0 = 0; j0 < mmq_x; j0 += ntx*mma_C::J) {
+        const int j = j0 + mma_C::get_j();
+#pragma unroll
+        for (int k01 = 0; k01 < WARP_SIZE; k01 += QR3_K*VDR_Q3_K_Q8_1_MMQ) {
+            mma_B B[2];
+            B[0].load(y_qs + j0*MMQ_TILE_Y_K + (k01 + 0),        MMQ_TILE_Y_K);
+            B[1].load(y_qs + j0*MMQ_TILE_Y_K + (k01 + mma_B::K), MMQ_TILE_Y_K);
+            const float dB = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                mma_C C[2];
+                C[0].mma_K4(A[n][k01/4 + 0], B[0]);
+                C[1].mma_K4(A[n][k01/4 + 1], B[1]);
+#pragma unroll
+                for (int l = 0; l < mma_C::ne; ++l) {
+                    sum[(j0/mma_C::J + n)*mma_C::ne + l] += dB * (C[0].x[l]*dA[n][l][k01/4 + 0] + C[1].x[l]*dA[n][l][k01/4 + 1]);
+                }
+            }
+        }
+    }
+#elif defined(INT8_MMA_AVAILABLE)
 
     typedef mma_int_A_I16K4 mma_A;
     typedef mma_int_A_I16K8 mma_A_K8;
@@ -1343,7 +1537,88 @@ static __device__ __forceinline__ void vec_dot_q2_K_q8_1_dp4a(
 template <int mmq_x, int mmq_y, int nwarps>
 static __device__ __forceinline__ void vec_dot_q2_K_q8_1_mma(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int & k00) {
-#ifdef INT8_MMA_AVAILABLE
+#ifdef AMD_WMMA_MMQ_AVAILABLE
+    typedef rdna3_wmma_A_I16K4 mma_A;
+    typedef rdna3_wmma_B_J16K4 mma_B;
+    typedef rdna3_wmma_C_I16J16 mma_C;
+
+    constexpr int ntx = (mmq_x >= 48) ? 2 : 1;
+    constexpr int rows_per_warp = ntx * mma_C::I;
+    y += (threadIdx.y % ntx) * (mma_B::J * MMQ_TILE_Y_K);
+
+    const int   * x_qs = (const int   *) x;
+    const half2 * x_dm = (const half2 *) x_qs + WARP_SIZE*2;
+    const int   * y_qs = (const int   *) y + 4;
+    const half2 * y_ds = (const half2 *) y;
+    const int i0 = (threadIdx.y / ntx) * rows_per_warp;
+
+    mma_A A[ntx][8];
+    float dA[ntx][mma_C::ne][8];
+    float mA[ntx][mma_C::ne][8];
+
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int k01 = 0; k01 < WARP_SIZE; k01 += 4) {
+            A[n][k01/4].load(x_qs + (i0 + n*mma_A::I)*MMQ_MMA_TILE_X_K_Q2_K + k00 + k01, MMQ_MMA_TILE_X_K_Q2_K);
+        }
+#pragma unroll
+        for (int l = 0; l < mma_C::ne; ++l) {
+            const int i = i0 + n*mma_C::I + mma_C::get_i(l);
+#pragma unroll
+            for (int k01 = 0; k01 < WARP_SIZE; k01 += QI8_1/2) {
+                const float2 dm = __half22float2(x_dm[i*MMQ_MMA_TILE_X_K_Q2_K + (k00 + k01)/(QI8_1/2)]);
+                dA[n][l][k01/(QI8_1/2)] = dm.x;
+                mA[n][l][k01/(QI8_1/2)] = dm.y;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j0 = 0; j0 < mmq_x; j0 += ntx*mma_C::J) {
+        const int j = j0 + mma_C::get_j();
+        const float2 dB = __half22float2(y_ds[j*MMQ_TILE_Y_K]);
+#pragma unroll
+        for (int k01 = 0; k01 < WARP_SIZE; k01 += QI8_1) {
+            mma_B B[2];
+            B[0].load(y_qs + j0*MMQ_TILE_Y_K + (k01 + 0),        MMQ_TILE_Y_K);
+            B[1].load(y_qs + j0*MMQ_TILE_Y_K + (k01 + mma_B::K), MMQ_TILE_Y_K);
+            mma_C Cm[2];
+            if (k01 >= WARP_SIZE * 3/4) {
+                mma_A A1;
+                A1.x = {0x01010101, 0x01010101, 0x01010101, 0x01010101};
+                Cm[0].mma_K4(A1, B[0]);
+                Cm[1].mma_K4(A1, B[1]);
+            }
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                mma_C Cd[2];
+                Cd[0].mma_K4(A[n][k01/4 + 0], B[0]);
+                Cd[1].mma_K4(A[n][k01/4 + 1], B[1]);
+#pragma unroll
+                for (int l = 0; l < mma_C::ne; ++l) {
+                    float tmp = Cd[0].x[l]*dA[n][l][k01/4 + 0] + Cd[1].x[l]*dA[n][l][k01/4 + 1];
+                    if (k01 >= WARP_SIZE * 3/4) {
+                        tmp -= Cm[0].x[l]*mA[n][l][k01/4 + 0] + Cm[1].x[l]*mA[n][l][k01/4 + 1];
+                    }
+                    sum[(j0/mma_C::J + n)*mma_C::ne + l] += tmp * (k01 < WARP_SIZE/2 ? dB.x : dB.y);
+                }
+            }
+        }
+#pragma unroll
+        for (int k01 = 0; k01 < WARP_SIZE * 3/4; k01 += QI8_1) {
+            const float2 sB = __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]);
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+                for (int l = 0; l < mma_C::ne; ++l) {
+                    sum[(j0/mma_C::J + n)*mma_C::ne + l] -= mA[n][l][k01/4 + 0] * sB.x;
+                    sum[(j0/mma_C::J + n)*mma_C::ne + l] -= mA[n][l][k01/4 + 1] * sB.y;
+                }
+            }
+        }
+    }
+#elif defined(INT8_MMA_AVAILABLE)
 
     typedef mma_int_A_I16K4 mma_A;
     typedef mma_int_A_I16K8 mma_A_K8;
@@ -2046,7 +2321,83 @@ static __device__ __forceinline__ void vec_dot_q6_K_q8_1_dp4a(
 template <int mmq_x, int mmq_y, int nwarps>
 static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int & k00) {
-#ifdef INT8_MMA_AVAILABLE
+#ifdef AMD_WMMA_MMQ_AVAILABLE
+    typedef rdna3_wmma_A_I16K4 mma_A;
+    typedef rdna3_wmma_B_J16K4 mma_B;
+    typedef rdna3_wmma_C_I16J16 mma_C;
+
+    constexpr int ntx = (mmq_x >= 48) ? 2 : 1;
+    constexpr int rows_per_warp = ntx * mma_C::I;
+    y += (threadIdx.y % ntx) * (mma_B::J * MMQ_TILE_Y_K);
+
+    const int   * x_qs = (const int   *) x;
+    const float * x_df = (const float *) x_qs + WARP_SIZE*2;
+    const int   * x_sc = (const int   *) x_df + WARP_SIZE/QI6_K;
+    const int   * y_qs = (const int   *) y + 4;
+    const float * y_df = (const float *) y;
+    const int i0 = (threadIdx.y / ntx) * rows_per_warp;
+
+    mma_A A[ntx][8];
+    int   scA[ntx][mma_C::ne][8];
+    float dA[ntx][mma_C::ne];
+
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int k01 = 0; k01 < WARP_SIZE; k01 += 4) {
+            A[n][k01/4].load(x_qs + (i0 + n*mma_A::I)*MMQ_MMA_TILE_X_K_Q6_K + k00 + k01, MMQ_MMA_TILE_X_K_Q6_K);
+        }
+#pragma unroll
+        for (int k01 = 0; k01 < WARP_SIZE; k01 += 16) {
+            const int k0 = k00 + k01;
+#pragma unroll
+            for (int l = 0; l < mma_C::ne; ++l) {
+                const int i = i0 + n*mma_C::I + mma_C::get_i(l);
+                const int sc_packed = x_sc[i*MMQ_MMA_TILE_X_K_Q6_K + k0/16];
+                const int8_t * sc = (const int8_t *) &sc_packed;
+#pragma unroll
+                for (int ksc = 0; ksc < 4; ++ksc) {
+                    scA[n][l][k01/4 + ksc] = sc[ksc];
+                }
+            }
+        }
+#pragma unroll
+        for (int l = 0; l < mma_C::ne; ++l) {
+            const int i = i0 + n*mma_C::I + mma_C::get_i(l);
+            dA[n][l] = x_df[i*MMQ_MMA_TILE_X_K_Q6_K];
+        }
+    }
+
+#pragma unroll
+    for (int j0 = 0; j0 < mmq_x; j0 += ntx*mma_C::J) {
+        const int j = j0 + mma_C::get_j();
+        float tmp[ntx][mma_C::ne] = {{0.0f}};
+#pragma unroll
+        for (int k01 = 0; k01 < WARP_SIZE; k01 += 8) {
+            mma_B B[2];
+            B[0].load(y_qs + j0*MMQ_TILE_Y_K + 0        + k01, MMQ_TILE_Y_K);
+            B[1].load(y_qs + j0*MMQ_TILE_Y_K + mma_B::K + k01, MMQ_TILE_Y_K);
+            const float dB = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                mma_C C[2];
+                C[0].mma_K4(A[n][k01/4 + 0], B[0]);
+                C[1].mma_K4(A[n][k01/4 + 1], B[1]);
+#pragma unroll
+                for (int l = 0; l < mma_C::ne; ++l) {
+                    tmp[n][l] += (C[0].x[l]*scA[n][l][k01/4 + 0] + C[1].x[l]*scA[n][l][k01/4 + 1]) * dB;
+                }
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+            for (int l = 0; l < mma_C::ne; ++l) {
+                sum[(j0/mma_C::J + n)*mma_C::ne + l] += tmp[n][l] * dA[n][l];
+            }
+        }
+    }
+#elif defined(INT8_MMA_AVAILABLE)
 
     typedef mma_int_A_I16K4 mma_A;
     typedef mma_int_B_J8K4  mma_B;
@@ -4320,7 +4671,30 @@ static __device__ __forceinline__ void mmq_write_back_dp4a(
 template<int mmq_x, int mmq_y, int nwarps, bool need_check>
 static __device__ __forceinline__ void mmq_write_back_mma(
     const float * __restrict__ sum, float * __restrict__ dst, const int & stride, const int & i_max, const int & j_max) {
-
+#ifdef AMD_WMMA_MMQ_AVAILABLE
+    typedef rdna3_wmma_C_I16J16 mma_C;
+    constexpr int ntx = (mmq_x >= 48) ? 2 : 1;
+    const int i0 = (threadIdx.y / ntx) * (ntx * mma_C::I);
+    static_assert(nwarps * mma_C::I == mmq_y, "nwarps*mma_C::I != mmq_y");
+#pragma unroll
+    for (int j0 = 0; j0 < mmq_x; j0 += ntx * mma_C::J) {
+        const int j = j0 + (threadIdx.y % ntx) * mma_C::J + mma_C::get_j();
+        if (j > j_max) {
+            continue;
+        }
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+            for (int l = 0; l < mma_C::ne; ++l) {
+                const int i = i0 + n * mma_C::I + mma_C::get_i(l);
+                if (need_check && i > i_max) {
+                    continue;
+                }
+                dst[j * stride + i] = sum[(j0 / mma_C::J + n) * mma_C::ne + l];
+            }
+        }
+    }
+#else
     typedef mma_int_C_I16J8 mma_C;
 
     constexpr int granularity = mmq_get_granularity_device(mmq_x);
@@ -4354,6 +4728,7 @@ static __device__ __forceinline__ void mmq_write_back_mma(
             }
         }
     }
+#endif // AMD_WMMA_MMQ_AVAILABLE
 }
 
 template<int mmq_x, int mmq_y, int nwarps>
@@ -4397,6 +4772,23 @@ static __device__ __forceinline__ void mmq_aec_add_dp4a(float * __restrict__ sum
 
 template<int mmq_x, int mmq_y, int nwarps>
 static __device__ __forceinline__ void mmq_aec_add_mma(float * __restrict__ sum, const float * __restrict__ s_v, const float * __restrict__ s_x) {
+#ifdef AMD_WMMA_MMQ_AVAILABLE
+    typedef rdna3_wmma_C_I16J16 mma_C;
+    constexpr int ntx = (mmq_x >= 48) ? 2 : 1;
+    const int i0 = (threadIdx.y / ntx) * (ntx * mma_C::I);
+#pragma unroll
+    for (int j0 = 0; j0 < mmq_x; j0 += ntx * mma_C::J) {
+        const int j = j0 + (threadIdx.y % ntx) * mma_C::J + mma_C::get_j();
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+            for (int l = 0; l < mma_C::ne; ++l) {
+                const int i = i0 + n * mma_C::I + mma_C::get_i(l);
+                sum[(j0 / mma_C::J + n) * mma_C::ne + l] += mmq_aec_dot(s_v, s_x, mmq_y, i, j);
+            }
+        }
+    }
+#else
     typedef mma_int_C_I16J8 mma_C;
     constexpr int granularity = mmq_get_granularity_device(mmq_x);
     constexpr int rows_per_warp = 2 * granularity;
@@ -4414,6 +4806,7 @@ static __device__ __forceinline__ void mmq_aec_add_mma(float * __restrict__ sum,
             }
         }
     }
+#endif // AMD_WMMA_MMQ_AVAILABLE
 }
 
 // -------------------------------------------------------------------------------------------------------------------------------------
@@ -4876,9 +5269,11 @@ static __device__ void mul_mat_q_process_tile(
 
 template <ggml_type type, int mmq_x, int nwarps, bool need_check, bool has_tail>
 #if defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__)
-#if defined(RDNA3) || defined(RDNA2)
+#if defined(RDNA3)
+    __launch_bounds__(WARP_SIZE*nwarps, 1)
+#elif defined(RDNA2)
     __launch_bounds__(WARP_SIZE*nwarps, 2)
-#endif // defined(RDNA3) || defined(RDNA2)
+#endif // defined(RDNA3) / defined(RDNA2)
 #else
 #if __CUDA_ARCH__ >= CC_VOLTA
     __launch_bounds__(WARP_SIZE*nwarps, 1)
@@ -4899,8 +5294,8 @@ static __global__ void mul_mat_q(
     constexpr int qk    = ggml_cuda_type_traits<type>::qk;
     constexpr int mmq_y = get_mmq_y_device();
 
-    // On AMD or old CUDA the performance with stream-k was worse, use conventional tiling instead:
-#if (defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__)) || __CUDA_ARCH__ < CC_VOLTA
+    // On older AMD (pre-RDNA3) or pre-Volta CUDA, use conventional tiling instead of stream-k:
+#if (defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__) && !defined(RDNA3)) || __CUDA_ARCH__ < CC_VOLTA
     {
         constexpr bool fixup = false;
         mul_mat_q_process_tile<type, mmq_x, nwarps, need_check, fixup, has_tail>
@@ -5038,7 +5433,7 @@ template<ggml_type type>
 static int mmq_get_shmem(const int mmq_x, const int mmq_y, const int cc) {
     const tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(type, mmq_y);
     const int mmq_tile_x_k = mmq_get_mma_tile_x_k(type);
-    const int shmem_x = int8_mma_available(cc) ? mmq_y*mmq_tile_x_k*sizeof(int) : txs.qs*sizeof(int) + txs.dm*sizeof(half2) + txs.sc*sizeof(int);
+    const int shmem_x = mmq_int8_mma_available(cc) ? mmq_y*mmq_tile_x_k*sizeof(int) : txs.qs*sizeof(int) + txs.dm*sizeof(half2) + txs.sc*sizeof(int);
     const int shmem_y = mmq_x*sizeof(block_q8_1_mmq);
     return shmem_x + GGML_PAD(shmem_y, MMQ_NWARPS*WARP_SIZE*sizeof(int));
 }
@@ -5067,7 +5462,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const int ntx = (args.ne11 + mmq_x - 1) / mmq_x;
     const dim3 block_nums_xy_tiling(nty, ntx, 1);
 
-    const bool use_stream_k = cc >= CC_VOLTA && cc < CC_OFFSET_AMD;
+    const bool use_stream_k = (cc >= CC_VOLTA && cc < CC_OFFSET_AMD) || cc >= CC_RDNA3;
     if (!use_stream_k) {
         if (args.ne01 % mmq_y == 0) {
             constexpr bool need_check = false;
@@ -5138,7 +5533,7 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
     const int mmq_x_max = get_mmq_x_max_host(cc);
     const int mmq_y = get_mmq_y_host(cc);
     const int block_num_y = (args.ne01 + mmq_y - 1) / mmq_y;
-    const bool use_stream_k = cc >= CC_VOLTA && cc < CC_OFFSET_AMD;
+    const bool use_stream_k = (cc >= CC_VOLTA && cc < CC_OFFSET_AMD) || cc >= CC_RDNA3;
 
     int mmq_x_best  = 0;
     int nparts_best = INT_MAX;

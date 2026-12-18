@@ -147,7 +147,9 @@ option(GGML_IQK_FLASH_ATTENTION             "ggml: enable the IQK FlashAttention
 option(GGML_IQK_FA_ALL_QUANTS               "ggml: compile all quants for IQK FlashAttention" ON)
 
 option(GGML_CURL                            "ggml: use libcurl to download model from an URL" OFF)
+option(GGML_HIP                             "ggml: use HIP (alias for GGML_HIPBLAS)"          OFF)
 option(GGML_HIPBLAS                         "ggml: use hipBLAS"                               OFF)
+option(GGML_HIP_GRAPHS                      "ggml: use HIP graphs"                            OFF)
 option(GGML_HIP_UMA                         "ggml: use HIP unified memory architecture"       OFF)
 option(GGML_VULKAN                          "ggml: use Vulkan"                                OFF)
 option(GGML_VULKAN_CHECK_RESULTS            "ggml: run Vulkan op checks"                      OFF)

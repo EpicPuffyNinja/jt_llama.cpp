@@ -93,6 +93,7 @@ public:
     ggml_tensor * get_experts(const ggml_tensor * tensor) const;
     // streaming prefill hooks
     bool prefill_stream_eligible(int32_t il, int64_t n_tokens) const;
+    int32_t clamp_ubatch_tokens(int32_t n_tokens) const;
     ggml_tensor * get_stream_experts(int32_t il, const ggml_tensor * tensor, int64_t n_tokens) const;
     void mark_layer_stream_mode(int32_t il, bool streaming);
     int32_t prefill_chunk_size() const;

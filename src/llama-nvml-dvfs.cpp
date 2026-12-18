@@ -13,6 +13,9 @@
 
 #if defined(__linux__) || defined(__unix__)
 #include <dlfcn.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
 #define LLAMA_NVML_DVFS_POSIX 1
 #else
 #define LLAMA_NVML_DVFS_POSIX 0
@@ -275,6 +278,253 @@ struct nvml_runtime {
     }
 };
 
+// Linux amdgpu sysfs multi-state ceiling-only DPM controller (zero external deps).
+// Keeps state 0 (sleep/min) enabled in bitmasks so hardware deep sleep stays active.
+struct amd_sysfs_runtime {
+    std::mutex mu;
+    bool atexit_registered = false;
+
+    struct dev_state {
+        int         lock_refcount    = 0;
+        int         offload_contexts = 0;
+        bool        is_manual        = false;
+        std::string applied_sclk;
+        std::string applied_mclk;
+    };
+    std::unordered_map<std::string, dev_state> states;
+
+    static amd_sysfs_runtime & instance() {
+        static amd_sysfs_runtime rt;
+        return rt;
+    }
+
+    static bool write_sysfs(const std::string & path, const std::string & val) {
+        const int fd = ::open(path.c_str(), O_WRONLY);
+        if (fd < 0) {
+            return false;
+        }
+        std::string payload = val;
+        if (payload.empty() || payload.back() != '\n') {
+            payload.push_back('\n');
+        }
+        const ssize_t n = ::write(fd, payload.data(), payload.size());
+        ::close(fd);
+        return n == static_cast<ssize_t>(payload.size());
+    }
+
+    static bool read_sysfs(const std::string & path, std::string & out) {
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            return false;
+        }
+        out.clear();
+        char buf[512];
+        for (;;) {
+            const ssize_t n = ::read(fd, buf, sizeof(buf));
+            if (n <= 0) {
+                break;
+            }
+            out.append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
+        return !out.empty();
+    }
+
+    static int max_dpm_index(const std::string & path) {
+        std::string text;
+        if (!read_sysfs(path, text)) {
+            return -1;
+        }
+        int max_idx = -1;
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t nl = text.find('\n', pos);
+            if (nl == std::string::npos) {
+                nl = text.size();
+            }
+            const size_t colon = text.find(':', pos);
+            if (colon != std::string::npos && colon < nl) {
+                const char * p = text.c_str() + pos;
+                while (p < text.c_str() + colon && (*p == ' ' || *p == '\t')) {
+                    ++p;
+                }
+                if (p < text.c_str() + colon && *p >= '0' && *p <= '9') {
+                    char * endptr = nullptr;
+                    long idx = std::strtol(p, &endptr, 10);
+                    if (endptr == text.c_str() + colon && idx >= 0 && idx < 64) {
+                        max_idx = std::max(max_idx, static_cast<int>(idx));
+                    }
+                }
+            }
+            pos = nl + 1;
+        }
+        return max_idx;
+    }
+
+    static std::string make_range_mask(int max_idx) {
+        std::string s;
+        for (int i = 0; i <= max_idx; ++i) {
+            if (i > 0) {
+                s.push_back(' ');
+            }
+            s += std::to_string(i);
+        }
+        return s;
+    }
+
+    static std::string find_card_dev_path(const char * explicit_card) {
+        if (explicit_card != nullptr && explicit_card[0] != '\0') {
+            std::string p = std::string("/sys/class/drm/") + explicit_card + "/device";
+            if (::access((p + "/pp_dpm_sclk").c_str(), R_OK) == 0 &&
+                ::access((p + "/pp_dpm_mclk").c_str(), R_OK) == 0 &&
+                ::access((p + "/power_dpm_force_performance_level").c_str(), R_OK) == 0) {
+                return p;
+            }
+            return {};
+        }
+
+        // pick discrete card with largest VRAM so CPU iGPUs are skipped
+        DIR * dir = ::opendir("/sys/class/drm");
+        if (!dir) {
+            return {};
+        }
+        std::string best_path;
+        uint64_t best_vram = 0;
+        bool found = false;
+        while (struct dirent * ent = ::readdir(dir)) {
+            if (std::strncmp(ent->d_name, "card", 4) != 0) {
+                continue;
+            }
+            // skip connector entries like card1-DP-1
+            if (std::strchr(ent->d_name, '-') != nullptr) {
+                continue;
+            }
+            std::string dev = std::string("/sys/class/drm/") + ent->d_name + "/device";
+            if (::access((dev + "/pp_dpm_sclk").c_str(), R_OK) != 0 ||
+                ::access((dev + "/pp_dpm_mclk").c_str(), R_OK) != 0 ||
+                ::access((dev + "/power_dpm_force_performance_level").c_str(), R_OK) != 0) {
+                continue;
+            }
+            uint64_t vram = 0;
+            std::string vstr;
+            if (read_sysfs(dev + "/mem_info_vram_total", vstr)) {
+                vram = std::strtoull(vstr.c_str(), nullptr, 10);
+            }
+            if (!found || vram > best_vram) {
+                best_vram = vram;
+                best_path = dev;
+                found = true;
+            }
+        }
+        ::closedir(dir);
+        return best_path;
+    }
+
+    static void on_process_exit() {
+        auto & rt = instance();
+        std::lock_guard<std::mutex> lock(rt.mu);
+        for (const auto & kv : rt.states) {
+            if (kv.second.lock_refcount > 0 || kv.second.is_manual) {
+                write_sysfs(kv.first + "/power_dpm_force_performance_level", "auto");
+            }
+        }
+        rt.states.clear();
+    }
+
+    void register_context(const std::string & dev_path, bool has_cpu_moe) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!atexit_registered) {
+            std::atexit(on_process_exit);
+            atexit_registered = true;
+        }
+        auto & st = states[dev_path];
+        if (has_cpu_moe) {
+            st.offload_contexts += 1;
+        }
+    }
+
+    void unregister_context(const std::string & dev_path, bool has_cpu_moe) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (has_cpu_moe) {
+            auto it = states.find(dev_path);
+            if (it != states.end() && it->second.offload_contexts > 0) {
+                it->second.offload_contexts -= 1;
+            }
+        }
+    }
+
+    bool device_has_offload_context(const std::string & dev_path) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = states.find(dev_path);
+        return it != states.end() && it->second.offload_contexts > 0;
+    }
+
+    bool set_masks(const std::string & dev_path, const std::string & sclk, const std::string & mclk,
+                   bool & holds_lock, bool & skipped_noop) {
+        std::lock_guard<std::mutex> lock(mu);
+        skipped_noop = false;
+        auto & st = states[dev_path];
+        if (st.is_manual && st.applied_sclk == sclk && st.applied_mclk == mclk) {
+            if (!holds_lock) {
+                st.lock_refcount += 1;
+                holds_lock = true;
+            }
+            skipped_noop = true;
+            return true;
+        }
+        if (!st.is_manual) {
+            if (!write_sysfs(dev_path + "/power_dpm_force_performance_level", "manual")) {
+                return false;
+            }
+        }
+        if (!sclk.empty() && !write_sysfs(dev_path + "/pp_dpm_sclk", sclk)) {
+            write_sysfs(dev_path + "/power_dpm_force_performance_level", "auto");
+            st.is_manual = false;
+            return false;
+        }
+        if (!mclk.empty() && !write_sysfs(dev_path + "/pp_dpm_mclk", mclk)) {
+            write_sysfs(dev_path + "/power_dpm_force_performance_level", "auto");
+            st.is_manual = false;
+            return false;
+        }
+        st.is_manual = true;
+        st.applied_sclk = sclk;
+        st.applied_mclk = mclk;
+        if (!holds_lock) {
+            st.lock_refcount += 1;
+            holds_lock = true;
+        }
+        return true;
+    }
+
+    bool reset_auto(const std::string & dev_path, bool & holds_lock, bool force_reset, bool & skipped_noop) {
+        std::lock_guard<std::mutex> lock(mu);
+        skipped_noop = false;
+        auto & st = states[dev_path];
+        if (holds_lock) {
+            if (st.lock_refcount > 0) {
+                st.lock_refcount -= 1;
+            }
+            holds_lock = false;
+        }
+        if (!force_reset && st.lock_refcount > 0) {
+            skipped_noop = true;
+            return true;
+        }
+        if (!st.is_manual && !force_reset) {
+            skipped_noop = true;
+            return true;
+        }
+        const bool ok = write_sysfs(dev_path + "/power_dpm_force_performance_level", "auto");
+        if (ok) {
+            st.is_manual = false;
+            st.applied_sclk.clear();
+            st.applied_mclk.clear();
+        }
+        return ok;
+    }
+};
+
 #endif // LLAMA_NVML_DVFS_POSIX
 
 static bool parse_env_bool(const char * name, bool default_val) {
@@ -376,18 +626,24 @@ void llama_nvml_dvfs::init(
     if (offload_cap_mhz_ > 0 && offload_cap_mhz_ < min_mhz_) { offload_cap_mhz_ = min_mhz_; }
     if (prefill_cap_mhz_ > 0 && prefill_cap_mhz_ < min_mhz_) { prefill_cap_mhz_ = min_mhz_; }
 
-    // bail if no cuda backend is bound here
+    // detect CUDA (NVML) or ROCm (amdgpu sysfs) backend
     bool has_cuda_backend = false;
+    bool has_rocm_backend = false;
     for (ggml_backend_t b : backends) {
         if (b != nullptr) {
             const char * bname = ggml_backend_name(b);
-            if (bname != nullptr && std::strncmp(bname, "CUDA", 4) == 0) {
-                has_cuda_backend = true;
-                break;
+            if (bname != nullptr) {
+                if (std::strncmp(bname, "CUDA", 4) == 0) {
+                    has_cuda_backend = true;
+                    break;
+                }
+                if (std::strncmp(bname, "ROCm", 4) == 0) {
+                    has_rocm_backend = true;
+                }
             }
         }
     }
-    if (!has_cuda_backend) {
+    if (!has_cuda_backend && !has_rocm_backend) {
         return;
     }
 
@@ -432,6 +688,73 @@ void llama_nvml_dvfs::init(
         if (offload_cap_mhz_ < min_mhz_) { offload_cap_mhz_ = min_mhz_; }
     }
 
+    if (!has_cuda_backend && has_rocm_backend) {
+        const char * env_card = std::getenv("JT_DVFS_AMD_CARD");
+        const std::string dev_path = amd_sysfs_runtime::find_card_dev_path(env_card);
+        if (dev_path.empty()) {
+            LLAMA_LOG_DEBUG("%s: no amdgpu sysfs DPM device found; DVFS disabled\n", __func__);
+            return;
+        }
+        const std::string dpm_path = dev_path + "/power_dpm_force_performance_level";
+        if (::access(dpm_path.c_str(), W_OK) != 0) {
+            LLAMA_LOG_DEBUG("%s: %s not writable; run with root/sysfs permissions for AMD in-graph DVFS\n",
+                    __func__, dpm_path.c_str());
+            if (debug_) {
+                std::fprintf(stderr, "[jt_amd_dvfs] disabled: %s not writable\n", dpm_path.c_str());
+            }
+            return;
+        }
+
+        const int max_sclk = amd_sysfs_runtime::max_dpm_index(dev_path + "/pp_dpm_sclk");
+        const int max_mclk = amd_sysfs_runtime::max_dpm_index(dev_path + "/pp_dpm_mclk");
+        // Default multi-state ceiling-only masks preserve state 0 sleep while stripping top boost
+        const std::string def_sclk = (max_sclk >= 2) ? amd_sysfs_runtime::make_range_mask(max_sclk - 1)
+                                                     : (max_sclk >= 0 ? amd_sysfs_runtime::make_range_mask(max_sclk) : "");
+        const std::string def_mclk = (max_mclk >= 3) ? amd_sysfs_runtime::make_range_mask(max_mclk - 1)
+                                                     : (max_mclk >= 0 ? amd_sysfs_runtime::make_range_mask(max_mclk) : "");
+
+        auto read_mask = [](const char * name, const std::string & def_val) -> std::string {
+            const char * v = std::getenv(name);
+            if (v == nullptr) {
+                return def_val;
+            }
+            if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "none") == 0) {
+                return {};
+            }
+            return std::string(v);
+        };
+
+        amd_dev_path_     = dev_path;
+        amd_vram_sclk_    = read_mask("JT_DVFS_AMD_VRAM_SCLK", def_sclk);
+        amd_vram_mclk_    = read_mask("JT_DVFS_AMD_VRAM_MCLK", def_mclk);
+        amd_offload_sclk_ = read_mask("JT_DVFS_AMD_OFFLOAD_SCLK", def_sclk);
+        amd_offload_mclk_ = read_mask("JT_DVFS_AMD_OFFLOAD_MCLK", def_mclk);
+        amd_prefill_sclk_ = read_mask("JT_DVFS_AMD_PREFILL_SCLK", "");
+        amd_prefill_mclk_ = read_mask("JT_DVFS_AMD_PREFILL_MCLK", "");
+
+        backend_ = BACKEND_AMD_SYSFS;
+        enabled_ = true;
+        regime_  = REGIME_UNSET;
+        amd_sysfs_runtime::instance().register_context(amd_dev_path_, has_cpu_moe_);
+
+        LLAMA_LOG_INFO("jt_amd_dvfs: ready on %s (cpu_moe_layers=%d/%zu, sclk=[%s/%s], mclk=[%s/%s], prefill=[%s|%s])\n",
+                amd_dev_path_.c_str(), n_cpu_moe_layers_, model.layers.size(),
+                amd_vram_sclk_.c_str(), amd_offload_sclk_.c_str(),
+                amd_vram_mclk_.c_str(), amd_offload_mclk_.c_str(),
+                amd_prefill_sclk_.empty() ? "auto" : amd_prefill_sclk_.c_str(),
+                amd_prefill_mclk_.empty() ? "auto" : amd_prefill_mclk_.c_str());
+        if (debug_) {
+            std::fprintf(stderr,
+                    "[jt_amd_dvfs] init dev=%s cpu_moe_layers=%d/%zu vram=(%s|%s) offload=(%s|%s) prefill=(%s|%s)\n",
+                    amd_dev_path_.c_str(), n_cpu_moe_layers_, model.layers.size(),
+                    amd_vram_sclk_.c_str(), amd_vram_mclk_.c_str(),
+                    amd_offload_sclk_.c_str(), amd_offload_mclk_.c_str(),
+                    amd_prefill_sclk_.empty() ? "auto" : amd_prefill_sclk_.c_str(),
+                    amd_prefill_mclk_.empty() ? "auto" : amd_prefill_mclk_.c_str());
+        }
+        return;
+    }
+
     auto & rt = nvml_runtime::instance();
     if (!rt.ensure_loaded()) {
         LLAMA_LOG_DEBUG("%s: libnvidia-ml.so.1 unavailable; in-graph NVML DVFS disabled\n", __func__);
@@ -451,6 +774,7 @@ void llama_nvml_dvfs::init(
 
     device_    = dev;
     gpu_index_ = phys_idx;
+    backend_   = BACKEND_NVML;
     enabled_   = true;
     regime_    = REGIME_UNSET;
     rt.register_context(device_, has_cpu_moe_);
@@ -475,6 +799,68 @@ void llama_nvml_dvfs::on_decode_begin(int32_t n_tokens, ggml_backend_sched_t sch
     return;
 #else
     if (!enabled_) {
+        return;
+    }
+
+    if (backend_ == BACKEND_AMD_SYSFS) {
+        auto & art = amd_sysfs_runtime::instance();
+        const bool use_offload = has_cpu_moe_ || art.device_has_offload_context(amd_dev_path_);
+        const bool is_prefill = (n_tokens > 1) && !is_spec_verify;
+        const bool has_prefill_cap = !amd_prefill_sclk_.empty() || !amd_prefill_mclk_.empty();
+        const regime target = is_prefill
+            ? (has_prefill_cap ? REGIME_PREFILL_CAP : REGIME_PREFILL_AUTO)
+            : (use_offload ? REGIME_DECODE_OFFLOAD : REGIME_DECODE_VRAM);
+
+        if (regime_ == target) {
+            return;
+        }
+
+        const std::string & target_sclk = is_prefill
+            ? amd_prefill_sclk_
+            : (target == REGIME_DECODE_OFFLOAD ? amd_offload_sclk_ : amd_vram_sclk_);
+        const std::string & target_mclk = is_prefill
+            ? amd_prefill_mclk_
+            : (target == REGIME_DECODE_OFFLOAD ? amd_offload_mclk_ : amd_vram_mclk_);
+        const bool want_manual = !target_sclk.empty() || !target_mclk.empty();
+
+        // drain in-flight kernels before capping clocks down from auto prefill
+        if (regime_ != REGIME_UNSET && want_manual && !amd_applied_manual_ && sched != nullptr) {
+            ggml_backend_sched_synchronize(sched);
+        }
+
+        const int64_t t0 = ggml_time_us();
+        bool skipped_noop = false;
+        const bool ok = want_manual
+            ? art.set_masks(amd_dev_path_, target_sclk, target_mclk, holds_lock_, skipped_noop)
+            : art.reset_auto(amd_dev_path_, holds_lock_, /*force_reset=*/true, skipped_noop);
+        const int64_t dt_us = ggml_time_us() - t0;
+
+        if (!ok) {
+            LLAMA_LOG_WARN("jt_amd_dvfs: sysfs transition to %s failed on %s (disabling hook)\n",
+                    regime_name(target), amd_dev_path_.c_str());
+            enabled_ = false;
+            return;
+        }
+
+        const regime prev = regime_;
+        regime_ = target;
+        amd_applied_manual_ = want_manual;
+        if (!skipped_noop) {
+            ++n_transitions_;
+            total_switch_us_ += dt_us;
+        }
+        if (debug_ && !skipped_noop) {
+            if (!want_manual) {
+                std::fprintf(stderr,
+                        "[jt_amd_dvfs] %s -> %s (n_tokens=%d, auto DPM, switch=%lld us)\n",
+                        regime_name(prev), regime_name(target), n_tokens, static_cast<long long>(dt_us));
+            } else {
+                std::fprintf(stderr,
+                        "[jt_amd_dvfs] %s -> %s (n_tokens=%d, verify=%d, sclk=[%s] mclk=[%s], switch=%lld us)\n",
+                        regime_name(prev), regime_name(target), n_tokens, is_spec_verify ? 1 : 0,
+                        target_sclk.c_str(), target_mclk.c_str(), static_cast<long long>(dt_us));
+            }
+        }
         return;
     }
 
@@ -558,6 +944,34 @@ void llama_nvml_dvfs::on_decode_begin(int32_t n_tokens, ggml_backend_sched_t sch
 
 void llama_nvml_dvfs::restore() {
 #if LLAMA_NVML_DVFS_POSIX
+    if (backend_ == BACKEND_AMD_SYSFS && !amd_dev_path_.empty()) {
+        auto & art = amd_sysfs_runtime::instance();
+        art.unregister_context(amd_dev_path_, has_cpu_moe_);
+        if (holds_lock_) {
+            bool skipped_noop = false;
+            const int64_t t0 = ggml_time_us();
+            const bool ok = art.reset_auto(amd_dev_path_, holds_lock_, /*force_reset=*/false, skipped_noop);
+            const int64_t dt_us = ggml_time_us() - t0;
+            if (debug_) {
+                std::fprintf(stderr,
+                        "[jt_amd_dvfs] restore dev=%s ok=%d transitions=%llu total_switch_us=%lld restore_us=%lld\n",
+                        amd_dev_path_.c_str(), ok ? 1 : 0, static_cast<unsigned long long>(n_transitions_),
+                        static_cast<long long>(total_switch_us_), static_cast<long long>(dt_us));
+            }
+        } else if (debug_ && n_transitions_ > 0) {
+            std::fprintf(stderr,
+                    "[jt_amd_dvfs] teardown dev=%s (already auto) transitions=%llu total_switch_us=%lld\n",
+                    amd_dev_path_.c_str(), static_cast<unsigned long long>(n_transitions_),
+                    static_cast<long long>(total_switch_us_));
+        }
+        enabled_ = false;
+        backend_ = BACKEND_NONE;
+        regime_  = REGIME_UNSET;
+        amd_applied_manual_ = false;
+        amd_dev_path_.clear();
+        return;
+    }
+
     if (device_ == nullptr) {
         return;
     }
