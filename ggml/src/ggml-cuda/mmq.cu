@@ -169,6 +169,12 @@ void ggml_cuda_op_mul_mat_q(ggml_backend_cuda_context & ctx, enum ggml_type type
         case GGML_TYPE_Q3_K_R4:
             mul_mat_q_case<GGML_TYPE_Q3_K_R4>(ctx, args, stream);
             break;
+        case GGML_TYPE_Q4_K_R4:
+            mul_mat_q_case<GGML_TYPE_Q4_K_R4>(ctx, args, stream);
+            break;
+        case GGML_TYPE_Q5_K_R4:
+            mul_mat_q_case<GGML_TYPE_Q5_K_R4>(ctx, args, stream);
+            break;
         case GGML_TYPE_IQ4_K_R4:
             mul_mat_q_case<GGML_TYPE_IQ4_K_R4>(ctx, args, stream);
             break;
@@ -253,6 +259,8 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11) {
         case GGML_TYPE_IQ6_K:
         case GGML_TYPE_IQ3_K_R4:
         case GGML_TYPE_Q3_K_R4:
+        case GGML_TYPE_Q4_K_R4:
+        case GGML_TYPE_Q5_K_R4:
         case GGML_TYPE_IQ4_K_R4:
         case GGML_TYPE_IQ5_K_R4:
         case GGML_TYPE_Q4_0:
