@@ -5272,7 +5272,30 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             return n;
         };
 
+        bool has_spec_verify = false;
+        bool has_non_spec_tokens = false;
+        for (const auto & slot : slots) {
+            if (!slot.is_processing()) {
+                continue;
+            }
+            if (slot.i_batch_dft.size() > 1 &&
+                    slot.i_batch_dft.front() >= i && slot.i_batch_dft.back() < i + n_tokens) {
+                has_spec_verify = true;
+            } else if (slot.i_batch >= i && slot.i_batch < i + n_tokens) {
+                has_non_spec_tokens = true;
+            } else if (slot.prompt_batch_i0 >= 0 &&
+                    slot.prompt_batch_i0 < i + n_tokens && slot.prompt_batch_i1 > i) {
+                has_non_spec_tokens = true;
+            }
+        }
+        const bool spec_verify_batch = has_spec_verify && !has_non_spec_tokens;
+        if (spec_verify_batch) {
+            llama_set_spec_verify(ctx, true);
+        }
         const int ret = server_decode(ctx, batch_view);
+        if (spec_verify_batch) {
+            llama_set_spec_verify(ctx, false);
+        }
         if (ret != 0) {
             if (n_batch == 1 || ret < 0) {
                 int user_cancel = -3;
