@@ -11,7 +11,11 @@
 #include <cmath>
 
 static constexpr int MOE_GRP_ROWS_PER_BLOCK = 4;  // 1 warp per row
+#if defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__)
+static constexpr int MOE_GRP_MIN_BLOCKS     = 4;  // 16 waves/CU on RDNA3
+#else
 static constexpr int MOE_GRP_MIN_BLOCKS     = 8;  // keeps regs <= 64
+#endif
 static constexpr int MOE_GRP_GRID_Y_CAP     = 16;
 
 // single-CTA gpu grouping (drops -1 sentinels, stays cuda-graph safe)

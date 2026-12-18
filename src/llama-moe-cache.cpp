@@ -1579,10 +1579,13 @@ struct llama_moe_cache::impl {
                     const size_t n_parts = g.banks.size();
                     const int32_t ne_g = (int32_t) g.ref[0]->ne[2];
                     bool use_ep = false;
-                    if (have_epack && (uint32_t) g.n_owners == ep_hdr.n_layers &&
+                    if (have_epack && (uint32_t) layers.size() == ep_hdr.n_layers &&
                             (uint32_t) ne_g == ep_hdr.n_expert && (uint32_t) n_parts == ep_hdr.n_parts) {
                         use_ep = true;
-                        for (size_t ip = 0; ip < n_parts; ++ip) {
+                        for (int32_t il : g.layers) {
+                            if ((uint32_t) layers[(size_t) il].owner >= ep_hdr.n_layers) { use_ep = false; break; }
+                        }
+                        for (size_t ip = 0; ip < n_parts && use_ep; ++ip) {
                             if (g.banks[ip]->nb[2] != ep_hdr.part_sizes[ip]) { use_ep = false; break; }
                         }
                     }
@@ -2449,7 +2452,7 @@ struct llama_moe_cache::impl {
         if (prof_is_dec) {
             ++prof_dec_calls;
             prof_dec_sync_us += (uint64_t) std::max<int64_t>(0, t_after_sync - t_cb_enter);
-            if (il == 0) ++prof_dec_rounds;
+            if (prof_prev_il < 0 || il <= prof_prev_il) ++prof_dec_rounds;
             if (prof_prev_exit_us > 0 && il == prof_prev_il + 1) {
                 prof_dec_inter_layer_us += (uint64_t) std::max<int64_t>(0, t_cb_enter - prof_prev_exit_us);
             }

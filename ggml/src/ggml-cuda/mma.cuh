@@ -1,3 +1,4 @@
+#pragma once
 #include "common.cuh"
 
 struct mma_int_A_I16K4 {
@@ -22,7 +23,7 @@ struct mma_int_A_I16K4 {
     }
 
     __device__ __forceinline__ void load(const int * __restrict__ xs0, const int & stride) {
-#if defined(INT8_MMA_AVAILABLE)
+#if defined(INT8_MMA_AVAILABLE) && !defined(AMD_WMMA_MMQ_AVAILABLE)
         const int * xs = xs0 + (threadIdx.x%I)*stride;
         asm("ldmatrix.sync.aligned.m8n8.x2.b16 {%0, %1}, [%2];"
             : "+r"(x[0]), "+r"(x[1])
@@ -58,7 +59,7 @@ struct mma_int_A_I16K8 {
     }
 
     __device__ __forceinline__ void load(const int * __restrict__ xs0, const int & stride) {
-#if defined(INT8_MMA_AVAILABLE)
+#if defined(INT8_MMA_AVAILABLE) && !defined(AMD_WMMA_MMQ_AVAILABLE)
         const int * xs = xs0 + (threadIdx.x%I)*stride + (threadIdx.x/I)*(K/2);
         asm("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];"
             : "+r"(x[0]), "+r"(x[1]), "+r"(x[2]), "+r"(x[3])
@@ -170,7 +171,7 @@ struct mma_int_C_I16J8 {
     }
 
     __device__ __forceinline__ void mma_K4(const mma_int_A_I16K4 & mma_A, const mma_int_B_J8K4 & mma_B) {
-#ifdef INT8_MMA_AVAILABLE
+#if defined(INT8_MMA_AVAILABLE) && !defined(AMD_WMMA_MMQ_AVAILABLE)
 #if __CUDA_ARCH__ >= CC_AMPERE
         asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
             : "+r"(x[0]), "+r"(x[1]), "+r"(x[2]), "+r"(x[3])
@@ -192,7 +193,7 @@ struct mma_int_C_I16J8 {
     }
 
     __device__ __forceinline__ void mma_K8(const mma_int_A_I16K8 & mma_A, const mma_int_B_J8K8 & mma_B) {
-#ifdef INT8_MMA_AVAILABLE
+#if defined(INT8_MMA_AVAILABLE) && !defined(AMD_WMMA_MMQ_AVAILABLE)
 #if __CUDA_ARCH__ >= CC_AMPERE
         asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
             : "+r"(x[0]), "+r"(x[1]), "+r"(x[2]), "+r"(x[3])
@@ -219,3 +220,94 @@ struct mma_int_C_I16J8 {
 #endif // INT8_MMA_AVAILABLE
     }
 };
+
+#if defined(AMD_WMMA_MMQ_AVAILABLE)
+// RDNA3 wave32 16x16x16 INT8 WMMA tiles (zero shuffles, 128-bit LDS loads).
+typedef int rdna3_v4i __attribute__((ext_vector_type(4)));
+typedef int rdna3_v8i __attribute__((ext_vector_type(8)));
+
+struct rdna3_wmma_A_I16K4 {
+    static constexpr int I  = 16;
+    static constexpr int K  = 4;
+    static constexpr int ne = 4;
+
+    rdna3_v4i x = {0, 0, 0, 0};
+
+    __device__ __forceinline__ void load(const int * __restrict__ xs0, const int & stride) {
+        const int4 v = *(const int4 *)(xs0 + (threadIdx.x % 16) * stride);
+        x = {v.x, v.y, v.z, v.w};
+    }
+};
+
+struct rdna3_wmma_A_I16K8 {
+    static constexpr int I  = 16;
+    static constexpr int K  = 8;
+    static constexpr int ne = 8;
+
+    rdna3_v4i x0 = {0, 0, 0, 0};
+    rdna3_v4i x1 = {0, 0, 0, 0};
+
+    __device__ __forceinline__ void load(const int * __restrict__ xs0, const int & stride) {
+        const int * row = xs0 + (threadIdx.x % 16) * stride;
+        const int4 v0 = *(const int4 *)(row + 0);
+        const int4 v1 = *(const int4 *)(row + 4);
+        x0 = {v0.x, v0.y, v0.z, v0.w};
+        x1 = {v1.x, v1.y, v1.z, v1.w};
+    }
+};
+
+struct rdna3_wmma_B_J16K4 {
+    static constexpr int J  = 16;
+    static constexpr int K  = 4;
+    static constexpr int ne = 4;
+
+    rdna3_v4i x = {0, 0, 0, 0};
+
+    __device__ __forceinline__ void load(const int * __restrict__ ys0, const int & stride) {
+        const int4 v = *(const int4 *)(ys0 + (threadIdx.x % 16) * stride);
+        x = {v.x, v.y, v.z, v.w};
+    }
+};
+
+struct rdna3_wmma_B_J16K8 {
+    static constexpr int J  = 16;
+    static constexpr int K  = 8;
+    static constexpr int ne = 8;
+
+    rdna3_v4i x0 = {0, 0, 0, 0};
+    rdna3_v4i x1 = {0, 0, 0, 0};
+
+    __device__ __forceinline__ void load(const int * __restrict__ ys0, const int & stride) {
+        const int * col = ys0 + (threadIdx.x % 16) * stride;
+        const int4 v0 = *(const int4 *)(col + 0);
+        const int4 v1 = *(const int4 *)(col + 4);
+        x0 = {v0.x, v0.y, v0.z, v0.w};
+        x1 = {v1.x, v1.y, v1.z, v1.w};
+    }
+};
+
+struct rdna3_wmma_C_I16J16 {
+    static constexpr int I  = 16;
+    static constexpr int J  = 16;
+    static constexpr int ne = 8;
+
+    rdna3_v8i x = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    static __device__ __forceinline__ int get_i(const int l) {
+        return 2 * l + (threadIdx.x / 16);
+    }
+
+    static __device__ __forceinline__ int get_j() {
+        return threadIdx.x % 16;
+    }
+
+    __device__ __forceinline__ void mma_K4(const rdna3_wmma_A_I16K4 & a, const rdna3_wmma_B_J16K4 & b) {
+        x = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a.x, true, b.x, x, false);
+    }
+
+    __device__ __forceinline__ void mma_K8(const rdna3_wmma_A_I16K8 & a, const rdna3_wmma_B_J16K8 & b) {
+        x = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a.x0, true, b.x0, x, false);
+        x = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a.x1, true, b.x1, x, false);
+    }
+};
+#endif // AMD_WMMA_MMQ_AVAILABLE

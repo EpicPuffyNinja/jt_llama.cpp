@@ -320,7 +320,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11) {
         return false;
     }
 
-    if (int8_mma_available(cc)) {
+    if (mmq_int8_mma_available(cc)) {
         return true;
     }
     if (type == GGML_TYPE_IQ1_S_R4) {

@@ -1228,7 +1228,7 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4) {
     return get_int_from_table_16(q4, kvalues_iq4nl);
 }
 
-#ifdef INT8_MMA_AVAILABLE
+#if defined(INT8_MMA_AVAILABLE) || (defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__) && defined(RDNA3))
 // get_int_from_table_16 with each value v replaced by q = round((v + 1152 + bias)*r): a table byte (biased by 128) under a
 // 0x64 high byte is the half 1152 + v, and 1280 + q is in [1024, 2048), where the half ulp is 1 and the low byte is q.
 static __device__ __forceinline__ int2 get_int_from_table_16_q8(const int & q4, const int8_t * values,

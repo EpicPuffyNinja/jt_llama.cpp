@@ -11,6 +11,7 @@
 #include <linux/io_uring.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -235,6 +236,14 @@ bool llama_nvme_uring::register_buffers(const std::vector<std::pair<void *, size
         iovs[i].iov_base = bufs[i].first;
         iovs[i].iov_len  = bufs[i].second;
         total_bytes += bufs[i].second;
+    }
+    if (geteuid() == 0) {
+        struct rlimit rl = {};
+        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < total_bytes + (64u << 20)) {
+            rl.rlim_cur = RLIM_INFINITY;
+            rl.rlim_max = RLIM_INFINITY;
+            (void) setrlimit(RLIMIT_MEMLOCK, &rl);
+        }
     }
     const int rc = sys_io_uring_register(ring_fd_, IORING_REGISTER_BUFFERS, iovs.data(), (unsigned) iovs.size());
     if (rc == 0) {

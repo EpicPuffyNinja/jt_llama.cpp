@@ -93,7 +93,7 @@ k_indexer_score_bm(const half2 * __restrict__ q, const char * __restrict__ k,
         const float * __restrict__ w, const uint32_t * __restrict__ bm, float * __restrict__ dst,
         const size_t nbk1, const size_t nbm, const int nrows, const int nhead, const int rows_per_block,
         const int ntok, const int nkcol) {
-#ifdef INT8_MMA_AVAILABLE
+#if defined(INT8_MMA_AVAILABLE) && !defined(AMD_WMMA_MMQ_AVAILABLE)
     using namespace ggml_cuda_mma;
     typedef tile<16, 8, half2> tile_A;
     typedef tile< 8, 8, half2> tile_B;
@@ -217,7 +217,7 @@ static __global__ void __launch_bounds__(8*WARP_SIZE, 2) k_indexer_score(const h
         const float * __restrict__ w, const mask_t * __restrict__ m, float * __restrict__ dst,
         const size_t nbk1, const size_t nbm, const int ncols, const int nrows, const int nhead, const int rows_per_block,
         const int ratio_arg, const int ntok_arg, const int nkcol_arg) {
-#ifdef INT8_MMA_AVAILABLE
+#if defined(INT8_MMA_AVAILABLE) && !defined(AMD_WMMA_MMQ_AVAILABLE)
     using namespace ggml_cuda_mma;
     typedef tile<16, 8, half2> tile_A;
     typedef tile< 8, 8, half2> tile_B;
