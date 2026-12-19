@@ -6164,20 +6164,52 @@ void ggml_backend_cuda_get_tensor_async_copy(
 #ifdef USE_CUDA_GRAPH
 
 static inline uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    // Key by base node pointer + node count + batch dims so variable-batch speculative steps
-    // (e.g. T=1..16 or variable accepted counts) keep separate graphs instead of thrashing.
-    uint64_t h = (uint64_t)(uintptr_t)cgraph->nodes[0];
+    // Key by structural identity (node count + endpoint/midpoint op/dims/names) instead of volatile
+    // host ggml_tensor* pointers so graph entries survive cgraph rebuilds across KV pad crossings
+    // and T=1/T=16 transitions without creating duplicate entries.
+    uint64_t h = 0xcbf29ce484222325ULL;
     auto mix = [&](uint64_t v) {
         h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
     };
-    mix((uint64_t)cgraph->n_nodes);
+    auto mix_str = [&](const char * s) {
+        uint64_t sh = 0xcbf29ce484222325ULL;
+        if (s) {
+            for (const unsigned char * p = (const unsigned char *) s; *p; ++p) {
+                sh ^= (uint64_t) (*p);
+                sh *= 0x100000001b3ULL;
+            }
+        }
+        mix(sh);
+    };
+    mix((uint64_t) cgraph->n_nodes);
+    bool has_named = false;
     if (cgraph->n_nodes > 0) {
-        const ggml_tensor * n0 = cgraph->nodes[0];
-        mix((uint64_t)n0->ne[1]);
-        mix((uint64_t)n0->ne[2]);
-        const ggml_tensor * nlast = cgraph->nodes[cgraph->n_nodes - 1];
-        mix((uint64_t)nlast->ne[1]);
-        mix((uint64_t)nlast->ne[2]);
+        const int idxs[3] = { 0, cgraph->n_nodes / 2, cgraph->n_nodes - 1 };
+        for (int k = 0; k < 3; ++k) {
+            const ggml_tensor * nt = cgraph->nodes[idxs[k]];
+            mix((uint64_t) nt->op);
+            mix((uint64_t) nt->type);
+            mix((uint64_t) nt->ne[0]);
+            mix((uint64_t) nt->ne[1]);
+            mix((uint64_t) nt->ne[2]);
+            if (nt->name[0] != '\0') {
+                mix_str(nt->name);
+                has_named = true;
+            }
+        }
+        if (!has_named) {
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                if (cgraph->nodes[i]->name[0] != '\0') {
+                    mix((uint64_t) i);
+                    mix_str(cgraph->nodes[i]->name);
+                    has_named = true;
+                    break;
+                }
+            }
+        }
+        if (!has_named) {
+            mix((uint64_t) (uintptr_t) cgraph->nodes[0]);
+        }
     }
     return h;
 }
@@ -6331,6 +6363,7 @@ static void set_ggml_graph_node_properties(ggml_tensor * node, ggml_graph_node_p
 }
 
 static int jt_cuda_prof_mode();
+static void jt_cuda_prof_record_cap(bool is_new, bool is_sz, bool diff_addr, bool diff_shape, bool diff_params);
 
 static bool is_cuda_graph_update_required(ggml_cuda_graph * graph, ggml_cgraph * cgraph) {
 
@@ -6340,26 +6373,48 @@ static bool is_cuda_graph_update_required(ggml_cuda_graph * graph, ggml_cgraph *
     }
 
     bool cuda_graph_update_required = false;
+    const bool is_new_inst = (graph->instance == nullptr);
+    const bool is_sz_diff  = (graph->ggml_graph_properties.size() != (size_t)cgraph->n_nodes);
 
-    if (graph->instance == nullptr) {
+    if (is_new_inst) {
         cuda_graph_update_required = true;
     }
 
     // Check if the graph size has changed
-    if (graph->ggml_graph_properties.size() != (size_t)cgraph->n_nodes) {
+    if (is_sz_diff) {
         cuda_graph_update_required = true;
         graph->ggml_graph_properties.resize(cgraph->n_nodes);
     }
 
     // Loop over nodes in GGML graph to determine if CUDA graph update is required
     // and store properties to allow this comparison for the next token
+    const bool prof_cap = jt_cuda_prof_mode() >= 1;
+    bool diff_addr = false, diff_shape = false, diff_params = false;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_graph_node_properties new_props;
         set_ggml_graph_node_properties(cgraph->nodes[i], &new_props, graph->use_cpy_indirection);
         if (memcmp(&graph->ggml_graph_properties[i], &new_props, sizeof(new_props)) != 0) {
+            if (prof_cap && !is_new_inst && !is_sz_diff) {
+                const auto & old = graph->ggml_graph_properties[i];
+                if (old.node_address != new_props.node_address || old.view_src != new_props.view_src ||
+                    old.view_offs != new_props.view_offs ||
+                    memcmp(old.src_address, new_props.src_address, sizeof(old.src_address)) != 0) {
+                    diff_addr = true;
+                }
+                if (memcmp(old.ne, new_props.ne, sizeof(old.ne)) != 0 ||
+                    memcmp(old.nb, new_props.nb, sizeof(old.nb)) != 0) {
+                    diff_shape = true;
+                }
+                if (memcmp(old.op_params, new_props.op_params, sizeof(old.op_params)) != 0) {
+                    diff_params = true;
+                }
+            }
             cuda_graph_update_required = true;
             memcpy(&graph->ggml_graph_properties[i], &new_props, sizeof(new_props));
         }
+    }
+    if (prof_cap && cuda_graph_update_required) {
+        jt_cuda_prof_record_cap(is_new_inst, is_sz_diff, diff_addr, diff_shape, diff_params);
     }
 
     graph->uid = cgraph->uid;
@@ -6408,6 +6463,12 @@ static int jt_cuda_prof_mode() {
 struct jt_cuda_prof_state {
     uint64_t graph_replays = 0;
     uint64_t graph_captures = 0;
+    uint64_t graph_cap_new = 0;
+    uint64_t graph_cap_upd = 0;
+    uint64_t graph_cap_sz = 0;
+    uint64_t graph_cap_addr = 0;
+    uint64_t graph_cap_shape = 0;
+    uint64_t graph_cap_op_params = 0;
     uint64_t graph_eager = 0;
     uint64_t graph_dis_arch = 0;
     uint64_t graph_dis_updates = 0;
@@ -6426,8 +6487,12 @@ struct jt_cuda_prof_state {
             auto & s = jt_cuda_prof();
             if (!jt_cuda_prof_mode()) return;
             std::fprintf(stderr,
-                "jt_prof_cuda graphs: replays=%llu captures=%llu eager=%llu (dis_arch=%llu dis_updates=%llu dis_compat=%llu)\n",
-                (unsigned long long) s.graph_replays, (unsigned long long) s.graph_captures, (unsigned long long) s.graph_eager,
+                "jt_prof_cuda graphs: replays=%llu captures=%llu (new=%llu upd=%llu sz=%llu addr=%llu shape=%llu params=%llu) eager=%llu (dis_arch=%llu dis_updates=%llu dis_compat=%llu)\n",
+                (unsigned long long) s.graph_replays, (unsigned long long) s.graph_captures,
+                (unsigned long long) s.graph_cap_new, (unsigned long long) s.graph_cap_upd,
+                (unsigned long long) s.graph_cap_sz, (unsigned long long) s.graph_cap_addr,
+                (unsigned long long) s.graph_cap_shape, (unsigned long long) s.graph_cap_op_params,
+                (unsigned long long) s.graph_eager,
                 (unsigned long long) s.graph_dis_arch, (unsigned long long) s.graph_dis_updates, (unsigned long long) s.graph_dis_compat);
             if (jt_cuda_prof_mode() >= 2) {
                 std::fprintf(stderr, "jt_prof_cuda_ops (decode-sized cgraph n_nodes>0, sorted top ops):\n");
@@ -6486,6 +6551,18 @@ struct jt_cuda_prof_state {
 jt_cuda_prof_state & jt_cuda_prof() {
     static jt_cuda_prof_state st;
     return st;
+}
+static void jt_cuda_prof_record_cap(bool is_new, bool is_sz, bool diff_addr, bool diff_shape, bool diff_params) {
+    auto & ps = jt_cuda_prof();
+    ps.ensure_reg();
+    if (is_new) ++ps.graph_cap_new;
+    else {
+        ++ps.graph_cap_upd;
+        if (is_sz) ++ps.graph_cap_sz;
+        if (diff_addr) ++ps.graph_cap_addr;
+        if (diff_shape) ++ps.graph_cap_shape;
+        if (diff_params) ++ps.graph_cap_op_params;
+    }
 }
 
 static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
@@ -6633,8 +6710,13 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
     bool use_cuda_graph = !disable_cuda_graphs_due_to_env && cuda_ctx->use_cuda_graph;
 
     ggml_cuda_graph * graph = nullptr;
+    int64_t prev_graph_used_us = 0;
     if (use_cuda_graph) {
         auto graph_key = ggml_cuda_graph_get_key(cgraph);
+        auto it_prev = cuda_ctx->cuda_graphs.find(graph_key);
+        if (it_prev != cuda_ctx->cuda_graphs.end() && it_prev->second) {
+            prev_graph_used_us = it_prev->second->last_used_time;
+        }
         graph = ggml_cuda_get_graph(*cuda_ctx, graph_key);
     }
     cuda_ctx->cur_graph = graph;
@@ -6658,26 +6740,34 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
     }
 
     if (use_cuda_graph) {
-        cuda_graph_update_required = is_cuda_graph_update_required(graph, cgraph);
-
+        // Refresh CPY indirection before checking node properties so capture #1 records
+        // indirection-masked CPY properties instead of forcing an immediate duplicate recapture on run #2.
         use_cuda_graph = check_node_graph_compatibility_and_refresh_copy_ops(graph, cgraph, use_cuda_graph, cuda_ctx->stream());
 
-        // Disable CUDA graphs (from the next token) if the use-case is demanding too many consecutive graph updates.
         if (use_cuda_graph) {
+            cuda_graph_update_required = is_cuda_graph_update_required(graph, cgraph);
+
+            // Disable CUDA graphs (from the next token) if the use-case is demanding too many consecutive graph updates.
+            // Sparse graphs invoked >200 ms apart (e.g. occasional T=1 replays crossing a 256-token KV pad) should not trip this.
             if (cuda_graph_update_required) {
-                graph->number_consecutive_updates++;
+                const int64_t now_us = ggml_time_us();
+                if (prev_graph_used_us > 0 && (now_us - prev_graph_used_us) > 200000) {
+                    graph->number_consecutive_updates = 1;
+                } else {
+                    graph->number_consecutive_updates++;
+                }
             } else {
                 graph->number_consecutive_updates = 0;
             }
-        }
 
-        if (graph->number_consecutive_updates >= 4) {
-            graph->disable_due_to_too_many_updates = true;
-            use_cuda_graph = false;
-            cuda_ctx->cur_graph = nullptr;
+            if (graph->number_consecutive_updates >= 4) {
+                graph->disable_due_to_too_many_updates = true;
+                use_cuda_graph = false;
+                cuda_ctx->cur_graph = nullptr;
 #ifndef NDEBUG
-            GGML_CUDA_LOG_DEBUG("%s: disabling CUDA graphs due to too many consecutive updates\n", __func__);
+                GGML_CUDA_LOG_DEBUG("%s: disabling CUDA graphs due to too many consecutive updates\n", __func__);
 #endif
+            }
         }
     }
 

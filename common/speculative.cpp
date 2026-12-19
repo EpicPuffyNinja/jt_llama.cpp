@@ -3738,6 +3738,78 @@ static float jt_prob_of_token(const float * logits, const jt_logit_metrics & m, 
     return (u >= -20.0f) ? (float) std::exp((double) u - (double) m.log_z) : 0.0f;
 }
 
+static float jt_fast_margin(
+        const float * logits, int n_vocab,
+        llama_token * out_top1 = nullptr,
+        llama_token * out_top2 = nullptr) {
+    if (!logits || n_vocab <= 0) return 0.0f;
+    float v1 = -std::numeric_limits<float>::infinity();
+    float v2 = -std::numeric_limits<float>::infinity();
+    int   i1 = 0;
+    int   i2 = 0;
+    for (int v = 0; v < n_vocab; ++v) {
+        const float z = logits[v];
+        if (z > v1) {
+            v2 = v1; i2 = i1;
+            v1 = z;  i1 = v;
+        } else if (z > v2) {
+            v2 = z;  i2 = v;
+        }
+    }
+    if (out_top1) *out_top1 = (llama_token) i1;
+    if (out_top2) *out_top2 = (llama_token) i2;
+    return std::isfinite(v2) ? (v1 - v2) : 100.0f;
+}
+
+static bool jt_detect_window_cycle(
+        const llama_tokens & recent,
+        size_t recent_limit,
+        llama_token sampled_before,
+        const std::vector<llama_token> & proposed,
+        int min_span) {
+    const size_t n_hist = std::min(recent.size(), recent_limit);
+    const size_t keep_hist = std::min<size_t>(n_hist, 1024);
+    std::vector<llama_token> tail;
+    tail.reserve(keep_hist + 1 + proposed.size());
+    if (keep_hist > 0) {
+        const size_t start = n_hist - keep_hist;
+        tail.insert(tail.end(), recent.begin() + (ptrdiff_t) start, recent.begin() + (ptrdiff_t) n_hist);
+    }
+    if (sampled_before != LLAMA_TOKEN_NULL && (tail.empty() || tail.back() != sampled_before)) {
+        tail.push_back(sampled_before);
+    }
+    tail.insert(tail.end(), proposed.begin(), proposed.end());
+    const size_t N = tail.size();
+    const size_t L1 = (size_t) std::max(10, min_span); // e.g. 20-gram appearing earlier (>= 32 tok back)
+    if (N >= L1 + 32) {
+        const llama_token * pat = tail.data() + (N - L1);
+        const size_t end_pos = N - L1 - 32;
+        for (size_t pos = 0; pos <= end_pos; ++pos) {
+            if (tail[pos] == pat[0] && tail[pos + L1 - 1] == pat[L1 - 1] &&
+                std::memcmp(tail.data() + pos, pat, L1 * sizeof(llama_token)) == 0) {
+                return true;
+            }
+        }
+    }
+    // 14-gram repeating >= 3 earlier non-overlapping times within the 1024-token window
+    const size_t L2 = 14;
+    if (N >= L2 + 64) {
+        const llama_token * pat = tail.data() + (N - L2);
+        const size_t end_pos = N - L2 - 28;
+        int hits = 0;
+        for (size_t pos = 0; pos <= end_pos; ) {
+            if (tail[pos] == pat[0] && tail[pos + L2 - 1] == pat[L2 - 1] &&
+                std::memcmp(tail.data() + pos, pat, L2 * sizeof(llama_token)) == 0) {
+                if (++hits >= 3) return true;
+                pos += L2;
+            } else {
+                ++pos;
+            }
+        }
+    }
+    return false;
+}
+
 static bool jt_detect_tail_loop(
         const llama_tokens & recent,
         size_t recent_limit,
@@ -3778,16 +3850,24 @@ struct jt_lazy_exact_controller {
     bool force_surgical = false;
     bool trace_mode     = false;
     bool loop_enabled   = true;
+    bool cycle_enabled  = false;
+    int  cycle_span     = 28;
+    int  cooldown_cycle = 1;
+    float pivot_mult    = 1.0f; // tighten rej_ratio on symbolic/numeric/control fork tokens (< 1.0 = stricter)
     bool debug          = false;
+    const llama_vocab * pivot_vocab = nullptr;
+    std::vector<uint8_t> pivot_lut;
     enum class drop_metric { auto_mass_or_r0, r0, r01, all, mass };
     drop_metric metric = drop_metric::r0;
     enum class replay_scope { all, prefix, fork, surgical };
     replay_scope scope = replay_scope::surgical;
 
-    float tau_rej_ratio   = 0.38f; // rej_dr0 / (rej_margin + 0.5) >= tau
-    float tau_rej_score   = -1.0f; // rej_H * rej_dr0 >= tau
-    float tau_mid_ratio   = -1.0f; // mid-prefix agreed-token ratio guard
-    float bonus_mult      = 1.0f;  // multiplier on tau_rej_ratio when all drafts agreed
+    float tau_rej_ratio       = 0.38f; // rej_dr0 / (rej_margin + 0.5) >= tau
+    float tau_rej_score       = -1.0f; // rej_H * rej_dr0 >= tau
+    float tau_mid_ratio       = -1.0f; // mid-prefix agreed-token ratio guard
+    float tau_mid_pivot_ratio = -1.0f; // fast-filtered mid-prefix guard on symbolic/numeric tokens only
+    float tau_mid_drop_min    = 0.35f; // min drop_i before scanning logits for mid_pivot
+    float bonus_mult          = 1.0f;  // multiplier on tau_rej_ratio when all drafts agreed
     float tau_esc_ratio   = -1.0f; // escalate replay RD on severe surprise (ratio >= tau_esc)
     int   esc_rd          = 2;
     float tau_pos0_margin = 0.80f; // pos0_margin < tau && pos0_dr0 >= tau_pos0_drop
@@ -3821,10 +3901,13 @@ struct jt_lazy_exact_controller {
     uint64_t trig_blind       = 0;
     uint64_t trig_reject      = 0;
     uint64_t trig_loop        = 0;
+    uint64_t trig_cycle       = 0;
+    uint64_t trig_pivot       = 0;
     uint64_t trig_streak      = 0;
     uint64_t trig_cooldown    = 0;
     uint64_t rollback_fails   = 0;
     uint64_t fast_us          = 0;
+    uint64_t scan_us          = 0;
     uint64_t rollback_us      = 0;
     uint64_t replay_us        = 0;
 
@@ -3841,11 +3924,17 @@ struct jt_lazy_exact_controller {
         force_replay   = env_i("JT_LAZY_EXACT_FORCE_REPLAY", 0) != 0;
         force_surgical = env_i("JT_LAZY_EXACT_FORCE_SURGICAL", 0) != 0;
         loop_enabled   = env_i("JT_LAZY_EXACT_LOOP", 1) != 0;
+        cycle_enabled  = env_i("JT_LAZY_EXACT_CYCLE", 0) != 0;
+        cycle_span     = std::clamp(env_i("JT_LAZY_EXACT_CYCLE_SPAN", 28), 8, 64);
+        cooldown_cycle = std::max(0, env_i("JT_LAZY_EXACT_CYCLE_COOLDOWN", 1));
+        pivot_mult     = env_f("JT_LAZY_EXACT_PIVOT_MULT", 1.0f);
         debug          = env_i("JT_LAZY_EXACT_DEBUG", 0) != 0;
-        tau_rej_ratio   = env_f("JT_LAZY_EXACT_REJ_RATIO", 0.38f);
-        tau_rej_score   = env_f("JT_LAZY_EXACT_REJ_SCORE", -1.0f);
-        tau_mid_ratio   = env_f("JT_LAZY_EXACT_MID_RATIO", -1.0f);
-        bonus_mult      = env_f("JT_LAZY_EXACT_BONUS_MULT", 1.0f);
+        tau_rej_ratio       = env_f("JT_LAZY_EXACT_REJ_RATIO", 0.38f);
+        tau_rej_score       = env_f("JT_LAZY_EXACT_REJ_SCORE", -1.0f);
+        tau_mid_ratio       = env_f("JT_LAZY_EXACT_MID_RATIO", -1.0f);
+        tau_mid_pivot_ratio = env_f("JT_LAZY_EXACT_MID_PIVOT_RATIO", -1.0f);
+        tau_mid_drop_min    = env_f("JT_LAZY_EXACT_MID_DROP_MIN", 0.35f);
+        bonus_mult          = env_f("JT_LAZY_EXACT_BONUS_MULT", 1.0f);
         tau_esc_ratio   = env_f("JT_LAZY_EXACT_ESCALATE_RATIO", -1.0f);
         esc_rd          = std::max(1, env_i("JT_LAZY_EXACT_ESCALATE_RD", 2));
         tau_pos0_margin = env_f("JT_LAZY_EXACT_POS0_MARGIN", 0.80f);
@@ -3887,7 +3976,7 @@ struct jt_lazy_exact_controller {
         }
         if (rounds > 0) {
             std::fprintf(stderr,
-                "jt_lazy_exact: rounds=%llu replays=%llu (%.1f%%, surg=%llu, esc=%llu, pf=%llu) [force=%llu rej_r=%llu rej_s=%llu mid=%llu pos0=%llu score=%llu margin=%llu entropy=%llu blind=%llu reject=%llu loop=%llu streak=%llu cooldown=%llu rb_fail=%llu] fast_s=%.3f rollback_ms=%.2f replay_s=%.3f\n",
+                "jt_lazy_exact: rounds=%llu replays=%llu (%.1f%%, surg=%llu, esc=%llu, pf=%llu) [force=%llu rej_r=%llu rej_s=%llu mid=%llu pos0=%llu score=%llu margin=%llu entropy=%llu blind=%llu reject=%llu loop=%llu cycle=%llu pivot=%llu streak=%llu cooldown=%llu rb_fail=%llu] fast_s=%.3f scan_ms=%.2f rollback_ms=%.2f replay_s=%.3f\n",
                 (unsigned long long) rounds,
                 (unsigned long long) replays,
                 100.0 * (double) replays / (double) rounds,
@@ -3905,13 +3994,44 @@ struct jt_lazy_exact_controller {
                 (unsigned long long) trig_blind,
                 (unsigned long long) trig_reject,
                 (unsigned long long) trig_loop,
+                (unsigned long long) trig_cycle,
+                (unsigned long long) trig_pivot,
                 (unsigned long long) trig_streak,
                 (unsigned long long) trig_cooldown,
                 (unsigned long long) rollback_fails,
                 fast_us / 1e6,
+                scan_us / 1e3,
                 rollback_us / 1e3,
                 replay_us / 1e6);
         }
+    }
+
+    bool is_pivot_token(const llama_vocab * vocab, llama_token tok) {
+        if (!vocab || tok < 0) return false;
+        if (pivot_vocab != vocab) {
+            pivot_vocab = vocab;
+            const int n = llama_vocab_n_tokens(vocab);
+            pivot_lut.assign((size_t) std::max(0, n), 0);
+            for (int t = 0; t < n; ++t) {
+                if (llama_vocab_is_eog(vocab, t)) {
+                    pivot_lut[(size_t) t] = 1;
+                    continue;
+                }
+                const char * txt = llama_vocab_get_text(vocab, t);
+                if (!txt) continue;
+                for (const unsigned char * p = (const unsigned char *) txt; *p; ++p) {
+                    const unsigned char c = *p;
+                    if ((c >= '0' && c <= '9') ||
+                        c == '=' || c == '+' || c == '-' || c == '*' || c == '/' || c == '^' ||
+                        c == '<' || c == '>' || c == '(' || c == ')' || c == '[' || c == ']' ||
+                        c == '{' || c == '}' || c == ';' || c == ':' || c == '\\' || c == '%') {
+                        pivot_lut[(size_t) t] = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        return (size_t) tok < pivot_lut.size() && pivot_lut[(size_t) tok] != 0;
     }
 
     bool active() const {
@@ -4379,6 +4499,7 @@ common_speculative_round_result common_speculative_run_round(
             ++le_ctrl.replays;
             ++le_ctrl.trig_cooldown;
             const int64_t t0 = ggml_time_us();
+            // keep cooldown full-batch blocking so draft tokens don't stay stuck in a fast-mode loop
             llama_set_lazy_exact_replay(ctx, true);
             llama_set_spec_verify(ctx, true);
             const int rc_cd = llama_decode(ctx, verify_batch);
@@ -4412,25 +4533,49 @@ common_speculative_round_result common_speculative_run_round(
                 return result;
             }
 
-            const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+            const llama_vocab * vocab = llama_model_get_vocab(model);
+            const int n_vocab = llama_vocab_n_tokens(vocab);
             llama_lazy_exact_drop_stats ds = {};
             const bool have_ds = llama_get_lazy_exact_drop_stats(ctx, &ds);
+            const bool need_entropy = (le_ctrl.tau_rej_score > 0.0f || le_ctrl.tau_score > 0.0f || le_ctrl.tau_entropy > 0.0f);
+            const bool use_pivot = (le_ctrl.pivot_mult > 0.0f && le_ctrl.pivot_mult != 1.0f);
 
             ids.reserve(verify_indices.size());
             bool need_full_pos0_replay = false;
             try {
                 for (size_t i = 0; i < verify_indices.size(); ++i) {
-                    const float * logits = llama_get_logits_ith(ctx, verify_indices[i]);
-                    const llama_token dtok = (i < draft.size()) ? draft[i] : LLAMA_TOKEN_NULL;
-                    const jt_logit_metrics m = jt_analyze_logits_row(logits, n_vocab, dtok);
-                    const float drop_i = (have_ds && ds.n_gated_layers > 0 && i < 16)
-                            ? le_ctrl.select_drop(ds, (int) i) : 0.0f;
-                    const float ratio_i = drop_i / (m.margin + 0.5f);
-                    const float score_i = m.entropy * drop_i;
-
                     const llama_token tok_i = common_sampler_sample(sampler, ctx, verify_indices[i], false);
                     const bool is_bonus = (i == draft.size());
                     const bool is_fork  = is_bonus || (tok_i != draft[i]);
+
+                    const float drop_i = (have_ds && ds.n_gated_layers > 0 && i < 16)
+                            ? le_ctrl.select_drop(ds, (int) i) : 0.0f;
+                    const bool check_mid_pivot = (!is_fork) &&
+                            (le_ctrl.tau_mid_pivot_ratio > 0.0f) &&
+                            (drop_i >= le_ctrl.tau_mid_drop_min) &&
+                            le_ctrl.is_pivot_token(vocab, tok_i);
+                    const bool need_check_nonfork = (le_ctrl.tau_mid_ratio > 0.0f) ||
+                            check_mid_pivot ||
+                            (i == 0 && le_ctrl.tau_pos0_margin > 0.0f);
+                    if (!is_fork && !need_check_nonfork) {
+                        common_sampler_accept(sampler, ctx, tok_i, true);
+                        ids.push_back(tok_i);
+                        continue;
+                    }
+
+                    const int64_t t_scan0 = ggml_time_us();
+                    const float * logits = llama_get_logits_ith(ctx, verify_indices[i]);
+                    const llama_token dtok = (i < draft.size()) ? draft[i] : LLAMA_TOKEN_NULL;
+                    jt_logit_metrics m;
+                    if (need_entropy) {
+                        m = jt_analyze_logits_row(logits, n_vocab, dtok);
+                    } else {
+                        m.margin = jt_fast_margin(logits, n_vocab, &m.top1_id, &m.top2_id);
+                    }
+                    le_ctrl.scan_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_scan0);
+
+                    const float ratio_i = drop_i / (m.margin + 0.5f);
+                    const float score_i = m.entropy * drop_i;
 
                     bool r_force     = false;
                     bool r_rej_ratio = false;
@@ -4443,12 +4588,25 @@ common_speculative_round_result common_speculative_run_round(
                     bool r_blind     = false;
                     bool r_reject    = false;
                     bool r_loop      = false;
+                    bool r_cycle     = false;
+                    bool r_pivot     = false;
                     bool r_streak    = false;
 
                     if (is_fork) {
-                        const float eff_tau_r = (is_bonus && le_ctrl.tau_rej_ratio > 0.0f)
+                        float eff_tau_r = (is_bonus && le_ctrl.tau_rej_ratio > 0.0f)
                                 ? (le_ctrl.tau_rej_ratio * le_ctrl.bonus_mult)
                                 : le_ctrl.tau_rej_ratio;
+                        const bool tok_is_pivot = use_pivot && (
+                                le_ctrl.is_pivot_token(vocab, tok_i) ||
+                                (dtok != LLAMA_TOKEN_NULL && le_ctrl.is_pivot_token(vocab, dtok)) ||
+                                le_ctrl.is_pivot_token(vocab, m.top2_id));
+                        if (tok_is_pivot && eff_tau_r > 0.0f) {
+                            const float pivot_tau = eff_tau_r * le_ctrl.pivot_mult;
+                            if (ratio_i >= pivot_tau && ratio_i < eff_tau_r) {
+                                r_pivot = true;
+                            }
+                            eff_tau_r = pivot_tau;
+                        }
                         r_force     = le_ctrl.force_surgical;
                         r_rej_ratio = (eff_tau_r > 0.0f && ratio_i >= eff_tau_r);
                         r_rej_score = (le_ctrl.tau_rej_score > 0.0f && score_i >= le_ctrl.tau_rej_score);
@@ -4460,19 +4618,28 @@ common_speculative_round_result common_speculative_run_round(
                         r_blind     = (le_ctrl.tau_blind_drop > 0.0f && drop_i >= le_ctrl.tau_blind_drop);
                         r_reject    = (i == 0 && le_ctrl.tau_reject_drop > 0.0f && drop_i >= le_ctrl.tau_reject_drop);
                         r_streak    = (le_ctrl.max_fast_streak > 0 && le_ctrl.fast_streak >= le_ctrl.max_fast_streak);
-                        if (le_ctrl.loop_enabled) {
+                        if (le_ctrl.loop_enabled || le_ctrl.cycle_enabled) {
                             std::vector<llama_token> prop = ids;
                             prop.push_back(tok_i);
-                            r_loop = jt_detect_tail_loop(draft_history, draft_history.size(), result.sampled_before, prop);
+                            if (le_ctrl.loop_enabled) {
+                                r_loop = jt_detect_tail_loop(draft_history, draft_history.size(), result.sampled_before, prop);
+                            }
+                            if (le_ctrl.cycle_enabled && !r_loop) {
+                                r_cycle = jt_detect_window_cycle(draft_history, draft_history.size(), result.sampled_before, prop, le_ctrl.cycle_span);
+                            }
                         }
                     } else {
-                        r_mid  = (le_ctrl.tau_mid_ratio > 0.0f && ratio_i >= le_ctrl.tau_mid_ratio);
+                        r_mid = (le_ctrl.tau_mid_ratio > 0.0f && ratio_i >= le_ctrl.tau_mid_ratio);
+                        if (!r_mid && check_mid_pivot && ratio_i >= le_ctrl.tau_mid_pivot_ratio) {
+                            r_mid = true;
+                            r_pivot = true;
+                        }
                         r_pos0 = (i == 0 && le_ctrl.tau_pos0_margin > 0.0f &&
                                 m.margin < le_ctrl.tau_pos0_margin && drop_i >= le_ctrl.tau_pos0_drop);
                     }
 
                     const bool fire = r_force || r_rej_ratio || r_rej_score || r_mid || r_pos0 ||
-                            r_score || r_margin || r_entropy || r_blind || r_reject || r_loop || r_streak;
+                            r_score || r_margin || r_entropy || r_blind || r_reject || r_loop || r_cycle || r_streak;
                     if (!fire) {
                         common_sampler_accept(sampler, ctx, tok_i, true);
                         ids.push_back(tok_i);
@@ -4481,6 +4648,46 @@ common_speculative_round_result common_speculative_run_round(
                             break;
                         }
                         continue;
+                    }
+
+                    // Roll back the whole batch on loop/cycle detection so the repeating prefix isn't left in KV/DeltaNet.
+                    if (r_loop || r_cycle) {
+                        const int64_t t_rb0 = ggml_time_us();
+                        const bool rb_ok = llama_spec_ckpt_rollback_to_step(ctx, spec_ckpt, seq_id, n_past, -1);
+                        le_ctrl.rollback_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_rb0);
+                        if (!rb_ok) {
+                            ++le_ctrl.rollback_fails;
+                            common_sampler_accept(sampler, ctx, tok_i, true);
+                            ids.push_back(tok_i);
+                            break;
+                        }
+                        const int64_t t_rp0 = ggml_time_us();
+                        llama_set_lazy_exact_replay_rd(ctx, le_ctrl.esc_rd);
+                        ++le_ctrl.esc_replays;
+                        le_ctrl.pf_queued += llama_prefetch_lazy_exact_experts(ctx, 0, (int32_t) verify_indices.size());
+                        llama_set_lazy_exact_replay(ctx, true);
+                        llama_set_spec_verify(ctx, true);
+                        const int rc2 = llama_decode(ctx, verify_batch);
+                        llama_set_spec_verify(ctx, false);
+                        llama_set_lazy_exact_replay(ctx, false);
+                        le_ctrl.replay_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_rp0);
+                        if (rc2 != 0) {
+                            llama_batch_free(verify_batch);
+                            result.failed = true;
+                            result.error = "speculative verify loop-break replay decode failed";
+                            return result;
+                        }
+                        ++le_ctrl.replays;
+                        le_ctrl.fast_streak = 0;
+                        if (r_loop)  ++le_ctrl.trig_loop;
+                        if (r_cycle) ++le_ctrl.trig_cycle;
+                        if (r_loop && le_ctrl.cooldown_loop > le_ctrl.cooldown_rem) {
+                            le_ctrl.cooldown_rem = le_ctrl.cooldown_loop;
+                        } else if (r_cycle && le_ctrl.cooldown_cycle > le_ctrl.cooldown_rem) {
+                            le_ctrl.cooldown_rem = le_ctrl.cooldown_cycle;
+                        }
+                        need_full_pos0_replay = true;
+                        break;
                     }
 
                     // If token 0 agreed with draft[0] and only pos0/mid fired, replay the full batch scoped to [0,1)
@@ -4496,6 +4703,11 @@ common_speculative_round_result common_speculative_run_round(
                             continue;
                         }
                         const int64_t t_rp0 = ggml_time_us();
+                        const bool do_esc0 = (le_ctrl.tau_esc_ratio > 0.0f && ratio_i >= le_ctrl.tau_esc_ratio);
+                        if (do_esc0) {
+                            llama_set_lazy_exact_replay_rd(ctx, le_ctrl.esc_rd);
+                            ++le_ctrl.esc_replays;
+                        }
                         le_ctrl.pf_queued += llama_prefetch_lazy_exact_experts(ctx, 0, 1);
                         llama_set_lazy_exact_replay_range(ctx, true, 0, 1);
                         llama_set_spec_verify(ctx, true);
@@ -4510,8 +4722,10 @@ common_speculative_round_result common_speculative_run_round(
                             return result;
                         }
                         ++le_ctrl.replays;
-                        if (r_mid)  ++le_ctrl.trig_mid;
-                        if (r_pos0) ++le_ctrl.trig_pos0;
+                        le_ctrl.fast_streak = 0;
+                        if (r_mid)   ++le_ctrl.trig_mid;
+                        if (r_pivot) ++le_ctrl.trig_pivot;
+                        if (r_pos0)  ++le_ctrl.trig_pos0;
                         if (le_ctrl.cooldown_trig > le_ctrl.cooldown_rem) {
                             le_ctrl.cooldown_rem = le_ctrl.cooldown_trig;
                         }
@@ -4541,7 +4755,7 @@ common_speculative_round_result common_speculative_run_round(
                     common_speculative_checkpoint_discard(spec->checkpoint, ctx);
 
                     const int64_t t_rp0 = ggml_time_us();
-                    const bool do_esc = (!r_force) && (r_loop || (le_ctrl.tau_esc_ratio > 0.0f && ratio_i >= le_ctrl.tau_esc_ratio));
+                    const bool do_esc = (!r_force) && (r_loop || r_cycle || (le_ctrl.tau_esc_ratio > 0.0f && ratio_i >= le_ctrl.tau_esc_ratio));
                     if (do_esc) {
                         llama_set_lazy_exact_replay_rd(ctx, le_ctrl.esc_rd);
                         ++le_ctrl.esc_replays;
@@ -4601,9 +4815,13 @@ common_speculative_round_result common_speculative_run_round(
                     if (r_blind)     ++le_ctrl.trig_blind;
                     if (r_reject)    ++le_ctrl.trig_reject;
                     if (r_loop)      ++le_ctrl.trig_loop;
+                    if (r_cycle)     ++le_ctrl.trig_cycle;
+                    if (r_pivot)     ++le_ctrl.trig_pivot;
                     if (r_streak)    ++le_ctrl.trig_streak;
                     if (r_loop && le_ctrl.cooldown_loop > le_ctrl.cooldown_rem) {
                         le_ctrl.cooldown_rem = le_ctrl.cooldown_loop;
+                    } else if (r_cycle && le_ctrl.cooldown_cycle > le_ctrl.cooldown_rem) {
+                        le_ctrl.cooldown_rem = le_ctrl.cooldown_cycle;
                     } else if (!r_force && le_ctrl.cooldown_trig > le_ctrl.cooldown_rem) {
                         le_ctrl.cooldown_rem = le_ctrl.cooldown_trig;
                     }
