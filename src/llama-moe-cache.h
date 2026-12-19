@@ -84,6 +84,8 @@ public:
     void begin_compute(bool track_single_token_decode);
     void set_spec_verify(bool active);
     void set_lazy_exact_replay(bool active, int32_t tok_begin = 0, int32_t tok_end = INT32_MAX);
+    void set_lazy_exact_replay_rd(int32_t rd_override);
+    size_t prefetch_lazy_exact_experts(int32_t tok_begin, int32_t tok_end);
     void set_router_weights(int32_t il, ggml_tensor * weights);
     bool get_last_drop_stats(llama_lazy_exact_drop_stats * out) const;
     bool lookahead_enabled() const;

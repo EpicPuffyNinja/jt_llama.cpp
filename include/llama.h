@@ -987,6 +987,12 @@ extern "C" {
     // token-scoped blocking exact replay: only tokens in [tok_begin, tok_end) block on SSD misses
     LLAMA_API void llama_set_lazy_exact_replay_range(
             struct llama_context * ctx, bool active, int32_t tok_begin, int32_t tok_end);
+    // override replay rank depth (RD) for the next replay pass (<=0 restores default)
+    LLAMA_API void llama_set_lazy_exact_replay_rd(
+            struct llama_context * ctx, int32_t rd_override);
+    // submit non-blocking cross-layer NVMe reads for missing experts recorded on pass 1
+    LLAMA_API size_t llama_prefetch_lazy_exact_experts(
+            struct llama_context * ctx, int32_t tok_begin, int32_t tok_end);
 
     // per-token dropped-expert telemetry from the last MoE decode pass (T <= 16)
     struct llama_lazy_exact_drop_stats {
@@ -1003,6 +1009,15 @@ extern "C" {
     LLAMA_API bool llama_get_lazy_exact_drop_stats(
             const struct llama_context * ctx,
             struct llama_lazy_exact_drop_stats * out);
+
+    // Roll back KV + recurrent state to after token `step` (step == -1 rolls back before n_past)
+    // without discarding the checkpoint.
+    LLAMA_API bool llama_spec_ckpt_rollback_to_step(
+            struct llama_context * ctx,
+            llama_ckpt_data ckpt_type,
+            llama_seq_id seq_id,
+            llama_pos n_past,
+            int step);
 
     // Roll back KV + recurrent state to pre-batch (before n_past) without discarding the checkpoint,
     // so the caller can immediately replay the same batch under exact expert execution.

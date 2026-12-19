@@ -3773,18 +3773,23 @@ static bool jt_detect_tail_loop(
 }
 
 struct jt_lazy_exact_controller {
-    bool enabled      = false;
-    bool force_replay = false;
-    bool trace_mode   = false;
-    bool loop_enabled = true;
-    bool debug        = false;
+    bool enabled        = false;
+    bool force_replay   = false;
+    bool force_surgical = false;
+    bool trace_mode     = false;
+    bool loop_enabled   = true;
+    bool debug          = false;
     enum class drop_metric { auto_mass_or_r0, r0, r01, all, mass };
     drop_metric metric = drop_metric::r0;
-    enum class replay_scope { all, prefix, fork };
-    replay_scope scope = replay_scope::fork;
+    enum class replay_scope { all, prefix, fork, surgical };
+    replay_scope scope = replay_scope::surgical;
 
     float tau_rej_ratio   = 0.38f; // rej_dr0 / (rej_margin + 0.5) >= tau
     float tau_rej_score   = -1.0f; // rej_H * rej_dr0 >= tau
+    float tau_mid_ratio   = -1.0f; // mid-prefix agreed-token ratio guard
+    float bonus_mult      = 1.0f;  // multiplier on tau_rej_ratio when all drafts agreed
+    float tau_esc_ratio   = -1.0f; // escalate replay RD on severe surprise (ratio >= tau_esc)
+    int   esc_rd          = 2;
     float tau_pos0_margin = 0.80f; // pos0_margin < tau && pos0_dr0 >= tau_pos0_drop
     float tau_pos0_drop   = 0.15f;
     float tau_score       = -1.0f; // max_i(H_i * drop_i)
@@ -3796,25 +3801,32 @@ struct jt_lazy_exact_controller {
     int   cooldown_trig   = 0;
     int   cooldown_loop   = 3;
     int   cooldown_rem    = 0;
+    int   max_fast_streak = -1; // force a surgical exact replay after N consecutive fast rounds
+    int   fast_streak     = 0;
 
     std::ofstream trace_out;
-    uint64_t rounds         = 0;
-    uint64_t replays        = 0;
-    uint64_t trig_force     = 0;
-    uint64_t trig_rej_ratio = 0;
-    uint64_t trig_rej_score = 0;
-    uint64_t trig_pos0      = 0;
-    uint64_t trig_score     = 0;
-    uint64_t trig_margin    = 0;
-    uint64_t trig_entropy   = 0;
-    uint64_t trig_blind     = 0;
-    uint64_t trig_reject    = 0;
-    uint64_t trig_loop      = 0;
-    uint64_t trig_cooldown  = 0;
-    uint64_t rollback_fails = 0;
-    uint64_t fast_us        = 0;
-    uint64_t rollback_us    = 0;
-    uint64_t replay_us      = 0;
+    uint64_t rounds           = 0;
+    uint64_t replays          = 0;
+    uint64_t surgical_replays = 0;
+    uint64_t esc_replays      = 0;
+    uint64_t pf_queued        = 0;
+    uint64_t trig_force       = 0;
+    uint64_t trig_rej_ratio   = 0;
+    uint64_t trig_rej_score   = 0;
+    uint64_t trig_mid         = 0;
+    uint64_t trig_pos0        = 0;
+    uint64_t trig_score       = 0;
+    uint64_t trig_margin      = 0;
+    uint64_t trig_entropy     = 0;
+    uint64_t trig_blind       = 0;
+    uint64_t trig_reject      = 0;
+    uint64_t trig_loop        = 0;
+    uint64_t trig_streak      = 0;
+    uint64_t trig_cooldown    = 0;
+    uint64_t rollback_fails   = 0;
+    uint64_t fast_us          = 0;
+    uint64_t rollback_us      = 0;
+    uint64_t replay_us        = 0;
 
     jt_lazy_exact_controller() {
         auto env_f = [](const char * name, float def_v) {
@@ -3825,12 +3837,17 @@ struct jt_lazy_exact_controller {
             const char * e = std::getenv(name);
             return (e && *e) ? std::atoi(e) : def_v;
         };
-        enabled      = env_i("JT_LAZY_EXACT", 0) != 0;
-        force_replay = env_i("JT_LAZY_EXACT_FORCE_REPLAY", 0) != 0;
-        loop_enabled = env_i("JT_LAZY_EXACT_LOOP", 1) != 0;
-        debug        = env_i("JT_LAZY_EXACT_DEBUG", 0) != 0;
+        enabled        = env_i("JT_LAZY_EXACT", 0) != 0;
+        force_replay   = env_i("JT_LAZY_EXACT_FORCE_REPLAY", 0) != 0;
+        force_surgical = env_i("JT_LAZY_EXACT_FORCE_SURGICAL", 0) != 0;
+        loop_enabled   = env_i("JT_LAZY_EXACT_LOOP", 1) != 0;
+        debug          = env_i("JT_LAZY_EXACT_DEBUG", 0) != 0;
         tau_rej_ratio   = env_f("JT_LAZY_EXACT_REJ_RATIO", 0.38f);
         tau_rej_score   = env_f("JT_LAZY_EXACT_REJ_SCORE", -1.0f);
+        tau_mid_ratio   = env_f("JT_LAZY_EXACT_MID_RATIO", -1.0f);
+        bonus_mult      = env_f("JT_LAZY_EXACT_BONUS_MULT", 1.0f);
+        tau_esc_ratio   = env_f("JT_LAZY_EXACT_ESCALATE_RATIO", -1.0f);
+        esc_rd          = std::max(1, env_i("JT_LAZY_EXACT_ESCALATE_RD", 2));
         tau_pos0_margin = env_f("JT_LAZY_EXACT_POS0_MARGIN", 0.80f);
         tau_pos0_drop   = env_f("JT_LAZY_EXACT_POS0_DROP", 0.15f);
         tau_score       = env_f("JT_LAZY_EXACT_SCORE", -1.0f);
@@ -3841,6 +3858,7 @@ struct jt_lazy_exact_controller {
         tau_reject_drop = env_f("JT_LAZY_EXACT_REJECT_DROP", -1.0f);
         cooldown_trig   = std::max(0, env_i("JT_LAZY_EXACT_COOLDOWN", 0));
         cooldown_loop   = std::max(0, env_i("JT_LAZY_EXACT_LOOP_COOLDOWN", 3));
+        max_fast_streak = env_i("JT_LAZY_EXACT_MAX_STREAK", -1);
         if (const char * em = std::getenv("JT_LAZY_EXACT_DROP_METRIC"); em && *em) {
             if (std::strcmp(em, "r0") == 0) metric = drop_metric::r0;
             else if (std::strcmp(em, "r01") == 0) metric = drop_metric::r01;
@@ -3852,6 +3870,7 @@ struct jt_lazy_exact_controller {
             if (std::strcmp(es, "all") == 0) scope = replay_scope::all;
             else if (std::strcmp(es, "prefix") == 0) scope = replay_scope::prefix;
             else if (std::strcmp(es, "fork") == 0) scope = replay_scope::fork;
+            else if (std::strcmp(es, "surgical") == 0) scope = replay_scope::surgical;
         }
         if (const char * et = std::getenv("JT_LAZY_EXACT_TRACE"); et && *et) {
             trace_out.open(et, std::ios::out | std::ios::trunc);
@@ -3868,13 +3887,17 @@ struct jt_lazy_exact_controller {
         }
         if (rounds > 0) {
             std::fprintf(stderr,
-                "jt_lazy_exact: rounds=%llu replays=%llu (%.1f%%) [force=%llu rej_r=%llu rej_s=%llu pos0=%llu score=%llu margin=%llu entropy=%llu blind=%llu reject=%llu loop=%llu cooldown=%llu rb_fail=%llu] fast_s=%.3f rollback_ms=%.2f replay_s=%.3f\n",
+                "jt_lazy_exact: rounds=%llu replays=%llu (%.1f%%, surg=%llu, esc=%llu, pf=%llu) [force=%llu rej_r=%llu rej_s=%llu mid=%llu pos0=%llu score=%llu margin=%llu entropy=%llu blind=%llu reject=%llu loop=%llu streak=%llu cooldown=%llu rb_fail=%llu] fast_s=%.3f rollback_ms=%.2f replay_s=%.3f\n",
                 (unsigned long long) rounds,
                 (unsigned long long) replays,
                 100.0 * (double) replays / (double) rounds,
+                (unsigned long long) surgical_replays,
+                (unsigned long long) esc_replays,
+                (unsigned long long) pf_queued,
                 (unsigned long long) trig_force,
                 (unsigned long long) trig_rej_ratio,
                 (unsigned long long) trig_rej_score,
+                (unsigned long long) trig_mid,
                 (unsigned long long) trig_pos0,
                 (unsigned long long) trig_score,
                 (unsigned long long) trig_margin,
@@ -3882,6 +3905,7 @@ struct jt_lazy_exact_controller {
                 (unsigned long long) trig_blind,
                 (unsigned long long) trig_reject,
                 (unsigned long long) trig_loop,
+                (unsigned long long) trig_streak,
                 (unsigned long long) trig_cooldown,
                 (unsigned long long) rollback_fails,
                 fast_us / 1e6,
@@ -3891,7 +3915,7 @@ struct jt_lazy_exact_controller {
     }
 
     bool active() const {
-        return enabled || force_replay || trace_mode;
+        return enabled || force_replay || force_surgical || trace_mode;
     }
 
     float select_drop(const llama_lazy_exact_drop_stats & ds, int idx) const {
@@ -4168,20 +4192,27 @@ int common_speculative_lazy_exact_verify(
         const bool any_other = r_score || r_margin || r_entropy || r_blind || r_reject;
         const bool only_rej  = (r_rej_ratio || r_rej_score) && !r_pos0 && !any_other;
         const bool only_pos0 = r_pos0 && !(r_rej_ratio || r_rej_score) && !any_other;
-        if (ctrl.scope == jt_lazy_exact_controller::replay_scope::fork && only_rej) {
-            rp_begin = (int32_t) rej_idx;
-            rp_end   = (int32_t) rej_idx + 1;
-        } else if (ctrl.scope == jt_lazy_exact_controller::replay_scope::fork && only_pos0) {
-            rp_begin = 0;
-            rp_end   = 1;
-        } else if (ctrl.scope == jt_lazy_exact_controller::replay_scope::prefix ||
-                   ctrl.scope == jt_lazy_exact_controller::replay_scope::fork) {
+        if (ctrl.scope == jt_lazy_exact_controller::replay_scope::fork ||
+            ctrl.scope == jt_lazy_exact_controller::replay_scope::surgical) {
+            if (only_rej) {
+                rp_begin = (int32_t) rej_idx;
+                rp_end   = (int32_t) rej_idx + 1;
+            } else if (only_pos0) {
+                rp_begin = 0;
+                rp_end   = 1;
+            } else {
+                rp_begin = 0;
+                rp_end   = (int32_t) n_checked;
+            }
+        } else if (ctrl.scope == jt_lazy_exact_controller::replay_scope::prefix) {
             rp_begin = 0;
             rp_end   = (int32_t) n_checked;
         }
     }
 
     const int64_t t_rp0 = ggml_time_us();
+    const int32_t pf_end = (rp_end == INT32_MAX) ? (int32_t) n_pos : rp_end;
+    ctrl.pf_queued += llama_prefetch_lazy_exact_experts(ctx, rp_begin, pf_end);
     llama_set_lazy_exact_replay_range(ctx, true, rp_begin, rp_end);
     llama_set_spec_verify(ctx, true);
     const int rc2 = run_decode(verify_batch);
@@ -4331,31 +4362,303 @@ common_speculative_round_result common_speculative_run_round(
         verify_indices.push_back((int) i + 1);
     }
 
-    const int verify_rc = common_speculative_lazy_exact_verify(
-            ctx,
-            verify_batch,
-            seq_id,
-            n_past,
-            verify_indices,
-            draft,
-            draft_history,
-            draft_history.size(),
-            result.sampled_before);
-    if (verify_rc != 0) {
-        llama_batch_free(verify_batch);
-        result.failed = true;
-        result.error = "speculative verify decode failed";
-        return result;
-    }
+    auto & le_ctrl = jt_lazy_exact_ctrl();
+    const bool use_surgical = (le_ctrl.enabled || le_ctrl.force_surgical) &&
+            !le_ctrl.trace_mode &&
+            !le_ctrl.force_replay &&
+            proposal_dists.empty() &&
+            (le_ctrl.scope == jt_lazy_exact_controller::replay_scope::surgical || le_ctrl.force_surgical);
+
     std::vector<llama_token> ids;
-    try {
-        ids = proposal_dists.empty()
-            ? common_sampler_sample_and_accept_n(sampler, ctx, verify_indices, draft)
-            : common_sampler_sample_and_accept_n(sampler, ctx, verify_indices, draft, proposal_dists);
-    } catch (const std::exception & e) {
+    bool surgical_committed = false;
+
+    if (use_surgical) {
+        ++le_ctrl.rounds;
+        if (le_ctrl.cooldown_rem > 0) {
+            --le_ctrl.cooldown_rem;
+            ++le_ctrl.replays;
+            ++le_ctrl.trig_cooldown;
+            const int64_t t0 = ggml_time_us();
+            llama_set_lazy_exact_replay(ctx, true);
+            llama_set_spec_verify(ctx, true);
+            const int rc_cd = llama_decode(ctx, verify_batch);
+            llama_set_spec_verify(ctx, false);
+            llama_set_lazy_exact_replay(ctx, false);
+            le_ctrl.replay_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t0);
+            if (rc_cd != 0) {
+                llama_batch_free(verify_batch);
+                result.failed = true;
+                result.error = "speculative verify cooldown decode failed";
+                return result;
+            }
+            try {
+                ids = common_sampler_sample_and_accept_n(sampler, ctx, verify_indices, draft);
+            } catch (const std::exception & e) {
+                llama_batch_free(verify_batch);
+                result.failed = true;
+                result.error = e.what();
+                return result;
+            }
+        } else {
+            const int64_t t_fast0 = ggml_time_us();
+            llama_set_spec_verify(ctx, true);
+            const int rc1 = llama_decode(ctx, verify_batch);
+            llama_set_spec_verify(ctx, false);
+            le_ctrl.fast_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_fast0);
+            if (rc1 != 0) {
+                llama_batch_free(verify_batch);
+                result.failed = true;
+                result.error = "speculative verify decode failed";
+                return result;
+            }
+
+            const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+            llama_lazy_exact_drop_stats ds = {};
+            const bool have_ds = llama_get_lazy_exact_drop_stats(ctx, &ds);
+
+            ids.reserve(verify_indices.size());
+            bool need_full_pos0_replay = false;
+            try {
+                for (size_t i = 0; i < verify_indices.size(); ++i) {
+                    const float * logits = llama_get_logits_ith(ctx, verify_indices[i]);
+                    const llama_token dtok = (i < draft.size()) ? draft[i] : LLAMA_TOKEN_NULL;
+                    const jt_logit_metrics m = jt_analyze_logits_row(logits, n_vocab, dtok);
+                    const float drop_i = (have_ds && ds.n_gated_layers > 0 && i < 16)
+                            ? le_ctrl.select_drop(ds, (int) i) : 0.0f;
+                    const float ratio_i = drop_i / (m.margin + 0.5f);
+                    const float score_i = m.entropy * drop_i;
+
+                    const llama_token tok_i = common_sampler_sample(sampler, ctx, verify_indices[i], false);
+                    const bool is_bonus = (i == draft.size());
+                    const bool is_fork  = is_bonus || (tok_i != draft[i]);
+
+                    bool r_force     = false;
+                    bool r_rej_ratio = false;
+                    bool r_rej_score = false;
+                    bool r_mid       = false;
+                    bool r_pos0      = false;
+                    bool r_score     = false;
+                    bool r_margin    = false;
+                    bool r_entropy   = false;
+                    bool r_blind     = false;
+                    bool r_reject    = false;
+                    bool r_loop      = false;
+                    bool r_streak    = false;
+
+                    if (is_fork) {
+                        const float eff_tau_r = (is_bonus && le_ctrl.tau_rej_ratio > 0.0f)
+                                ? (le_ctrl.tau_rej_ratio * le_ctrl.bonus_mult)
+                                : le_ctrl.tau_rej_ratio;
+                        r_force     = le_ctrl.force_surgical;
+                        r_rej_ratio = (eff_tau_r > 0.0f && ratio_i >= eff_tau_r);
+                        r_rej_score = (le_ctrl.tau_rej_score > 0.0f && score_i >= le_ctrl.tau_rej_score);
+                        r_pos0      = (i == 0 && le_ctrl.tau_pos0_margin > 0.0f &&
+                                m.margin < le_ctrl.tau_pos0_margin && drop_i >= le_ctrl.tau_pos0_drop);
+                        r_score     = (le_ctrl.tau_score > 0.0f && score_i >= le_ctrl.tau_score);
+                        r_margin    = (le_ctrl.tau_margin > 0.0f && m.margin < le_ctrl.tau_margin && drop_i >= le_ctrl.tau_drop_min);
+                        r_entropy   = (le_ctrl.tau_entropy > 0.0f && m.entropy > le_ctrl.tau_entropy && drop_i >= le_ctrl.tau_drop_min);
+                        r_blind     = (le_ctrl.tau_blind_drop > 0.0f && drop_i >= le_ctrl.tau_blind_drop);
+                        r_reject    = (i == 0 && le_ctrl.tau_reject_drop > 0.0f && drop_i >= le_ctrl.tau_reject_drop);
+                        r_streak    = (le_ctrl.max_fast_streak > 0 && le_ctrl.fast_streak >= le_ctrl.max_fast_streak);
+                        if (le_ctrl.loop_enabled) {
+                            std::vector<llama_token> prop = ids;
+                            prop.push_back(tok_i);
+                            r_loop = jt_detect_tail_loop(draft_history, draft_history.size(), result.sampled_before, prop);
+                        }
+                    } else {
+                        r_mid  = (le_ctrl.tau_mid_ratio > 0.0f && ratio_i >= le_ctrl.tau_mid_ratio);
+                        r_pos0 = (i == 0 && le_ctrl.tau_pos0_margin > 0.0f &&
+                                m.margin < le_ctrl.tau_pos0_margin && drop_i >= le_ctrl.tau_pos0_drop);
+                    }
+
+                    const bool fire = r_force || r_rej_ratio || r_rej_score || r_mid || r_pos0 ||
+                            r_score || r_margin || r_entropy || r_blind || r_reject || r_loop || r_streak;
+                    if (!fire) {
+                        common_sampler_accept(sampler, ctx, tok_i, true);
+                        ids.push_back(tok_i);
+                        if (is_fork) {
+                            ++le_ctrl.fast_streak;
+                            break;
+                        }
+                        continue;
+                    }
+
+                    // If token 0 agreed with draft[0] and only pos0/mid fired, replay the full batch scoped to [0,1)
+                    // so we don't throw away the rest of the draft block when tok0 stays unchanged.
+                    if (i == 0 && !is_fork) {
+                        const int64_t t_rb0 = ggml_time_us();
+                        const bool rb_ok = llama_spec_ckpt_rollback_to_step(ctx, spec_ckpt, seq_id, n_past, -1);
+                        le_ctrl.rollback_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_rb0);
+                        if (!rb_ok) {
+                            ++le_ctrl.rollback_fails;
+                            common_sampler_accept(sampler, ctx, tok_i, true);
+                            ids.push_back(tok_i);
+                            continue;
+                        }
+                        const int64_t t_rp0 = ggml_time_us();
+                        le_ctrl.pf_queued += llama_prefetch_lazy_exact_experts(ctx, 0, 1);
+                        llama_set_lazy_exact_replay_range(ctx, true, 0, 1);
+                        llama_set_spec_verify(ctx, true);
+                        const int rc2 = llama_decode(ctx, verify_batch);
+                        llama_set_spec_verify(ctx, false);
+                        llama_set_lazy_exact_replay_range(ctx, false, 0, INT32_MAX);
+                        le_ctrl.replay_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_rp0);
+                        if (rc2 != 0) {
+                            llama_batch_free(verify_batch);
+                            result.failed = true;
+                            result.error = "speculative verify replay decode failed";
+                            return result;
+                        }
+                        ++le_ctrl.replays;
+                        if (r_mid)  ++le_ctrl.trig_mid;
+                        if (r_pos0) ++le_ctrl.trig_pos0;
+                        if (le_ctrl.cooldown_trig > le_ctrl.cooldown_rem) {
+                            le_ctrl.cooldown_rem = le_ctrl.cooldown_trig;
+                        }
+                        need_full_pos0_replay = true;
+                        break;
+                    }
+
+                    // Surgical T=1 replay at position i: keep accepted tokens 0..i-1 committed in KV/DeltaNet/Conv1D,
+                    // pre-warm missing experts across layers via io_uring, and re-run only token i with exact experts.
+                    const bool has_feat = common_speculative_has_target_features(spec);
+                    std::vector<float> saved_hidden;
+                    bool hidden_ok = true;
+                    if (has_feat && i > 0) {
+                        std::vector<int32_t> pref_idx(verify_indices.begin(), verify_indices.begin() + i);
+                        hidden_ok = common_speculative_copy_output_hidden_rows(spec, ctx, pref_idx, saved_hidden);
+                    }
+
+                    const int64_t t_rb0 = ggml_time_us();
+                    const bool rb_ok = llama_spec_ckpt_rollback_to_step(ctx, spec_ckpt, seq_id, n_past, (int) i - 1);
+                    le_ctrl.rollback_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_rb0);
+                    if (!rb_ok) {
+                        ++le_ctrl.rollback_fails;
+                        common_sampler_accept(sampler, ctx, tok_i, true);
+                        ids.push_back(tok_i);
+                        break;
+                    }
+                    common_speculative_checkpoint_discard(spec->checkpoint, ctx);
+
+                    const int64_t t_rp0 = ggml_time_us();
+                    const bool do_esc = (!r_force) && (r_loop || (le_ctrl.tau_esc_ratio > 0.0f && ratio_i >= le_ctrl.tau_esc_ratio));
+                    if (do_esc) {
+                        llama_set_lazy_exact_replay_rd(ctx, le_ctrl.esc_rd);
+                        ++le_ctrl.esc_replays;
+                    }
+                    le_ctrl.pf_queued += llama_prefetch_lazy_exact_experts(ctx, (int32_t) i, (int32_t) i + 1);
+                    llama_batch one_batch = llama_batch_init(1, 0, 1);
+                    common_batch_add(one_batch, verify_batch.token[i], n_past + (llama_pos) i, { seq_id }, true);
+                    if (common_speculative_has_type(spec, COMMON_SPECULATIVE_TYPE_MTP)) {
+                        llama_set_embeddings(ctx, true);
+                    }
+                    llama_set_lazy_exact_replay_range(ctx, true, 0, 1);
+                    llama_set_spec_verify(ctx, false);
+                    const int rc2 = llama_decode(ctx, one_batch);
+                    llama_set_lazy_exact_replay_range(ctx, false, 0, INT32_MAX);
+                    llama_batch_free(one_batch);
+                    le_ctrl.replay_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_rp0);
+                    if (rc2 != 0) {
+                        llama_batch_free(verify_batch);
+                        result.failed = true;
+                        result.error = "surgical exact replay decode failed";
+                        return result;
+                    }
+
+                    const llama_token exact_tok = common_sampler_sample(sampler, ctx, 0, false);
+                    common_sampler_accept(sampler, ctx, exact_tok, true);
+                    ids.push_back(exact_tok);
+
+                    const common_speculative_type spec_type_used = spec->curr_impl != nullptr
+                            ? spec->curr_impl->type : COMMON_SPECULATIVE_TYPE_NONE;
+                    common_speculative_accept(spec, (int) i);
+                    if (has_feat) {
+                        std::vector<float> exact_row;
+                        if (hidden_ok && common_speculative_copy_output_hidden_rows(spec, ctx, { 0 }, exact_row)) {
+                            saved_hidden.insert(saved_hidden.end(), exact_row.begin(), exact_row.end());
+                            const llama_pos feat_pos_base = common_speculative_has_dflash_family(spec)
+                                    ? n_past : (n_past + 1);
+                            if (!common_speculative_commit_accepted_hidden_rows(
+                                    spec, spec_type_used, seq_id, feat_pos_base, result.sampled_before, ids, saved_hidden)) {
+                                common_speculative_clear_sequence_hidden(spec, seq_id);
+                            }
+                        } else {
+                            common_speculative_clear_sequence_hidden(spec, seq_id);
+                        }
+                    }
+
+                    ++le_ctrl.replays;
+                    ++le_ctrl.surgical_replays;
+                    le_ctrl.fast_streak = 0;
+                    if (r_force)     ++le_ctrl.trig_force;
+                    if (r_rej_ratio) ++le_ctrl.trig_rej_ratio;
+                    if (r_rej_score) ++le_ctrl.trig_rej_score;
+                    if (r_mid)       ++le_ctrl.trig_mid;
+                    if (r_pos0)      ++le_ctrl.trig_pos0;
+                    if (r_score)     ++le_ctrl.trig_score;
+                    if (r_margin)    ++le_ctrl.trig_margin;
+                    if (r_entropy)   ++le_ctrl.trig_entropy;
+                    if (r_blind)     ++le_ctrl.trig_blind;
+                    if (r_reject)    ++le_ctrl.trig_reject;
+                    if (r_loop)      ++le_ctrl.trig_loop;
+                    if (r_streak)    ++le_ctrl.trig_streak;
+                    if (r_loop && le_ctrl.cooldown_loop > le_ctrl.cooldown_rem) {
+                        le_ctrl.cooldown_rem = le_ctrl.cooldown_loop;
+                    } else if (!r_force && le_ctrl.cooldown_trig > le_ctrl.cooldown_rem) {
+                        le_ctrl.cooldown_rem = le_ctrl.cooldown_trig;
+                    }
+                    if (le_ctrl.debug) {
+                        std::fprintf(stderr,
+                            "[jt_lazy_exact] surgical #%llu round=%llu pos=%d i=%zu/%zu ratio=%.2f m=%.2f drop=%.2f loop=%d\n",
+                            (unsigned long long) le_ctrl.replays, (unsigned long long) le_ctrl.rounds,
+                            (int) n_past, i, draft.size(), ratio_i, m.margin, drop_i, (int) r_loop);
+                    }
+                    surgical_committed = true;
+                    break;
+                }
+                if (need_full_pos0_replay) {
+                    ids = common_sampler_sample_and_accept_n(sampler, ctx, verify_indices, draft);
+                }
+            } catch (const std::exception & e) {
+                llama_batch_free(verify_batch);
+                result.failed = true;
+                result.error = e.what();
+                return result;
+            }
+        }
+    } else {
+        const int verify_rc = common_speculative_lazy_exact_verify(
+                ctx,
+                verify_batch,
+                seq_id,
+                n_past,
+                verify_indices,
+                draft,
+                draft_history,
+                draft_history.size(),
+                result.sampled_before);
+        if (verify_rc != 0) {
+            llama_batch_free(verify_batch);
+            result.failed = true;
+            result.error = "speculative verify decode failed";
+            return result;
+        }
+        try {
+            ids = proposal_dists.empty()
+                ? common_sampler_sample_and_accept_n(sampler, ctx, verify_indices, draft)
+                : common_sampler_sample_and_accept_n(sampler, ctx, verify_indices, draft, proposal_dists);
+        } catch (const std::exception & e) {
+            llama_batch_free(verify_batch);
+            result.failed = true;
+            result.error = e.what();
+            return result;
+        }
+    }
+
+    if (surgical_committed) {
+        result.ids = std::move(ids);
+        result.used_speculative = true;
         llama_batch_free(verify_batch);
-        result.failed = true;
-        result.error = e.what();
         return result;
     }
 

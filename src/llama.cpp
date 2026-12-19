@@ -13526,12 +13526,13 @@ bool llama_spec_ckpt_restore(struct llama_context * ctx, llama_ckpt_data ckpt_ty
     return llama_spec_ckpt_restore_ex(ctx, ckpt_type, seq_id, n_past, accepted_step) != LLAMA_SPEC_CKPT_RESTORE_FAILED;
 }
 
-bool llama_spec_ckpt_rollback_pre_batch(
+bool llama_spec_ckpt_rollback_to_step(
         struct llama_context * ctx,
         llama_ckpt_data ckpt_type,
         llama_seq_id seq_id,
-        llama_pos n_past) {
-    if (ctx == nullptr || seq_id < 0) {
+        llama_pos n_past,
+        int step) {
+    if (ctx == nullptr || seq_id < 0 || step < -1) {
         return false;
     }
     auto & kv = ctx->kv_self;
@@ -13543,8 +13544,8 @@ bool llama_spec_ckpt_rollback_pre_batch(
         }
     }
     if (!has_recurrent_state && !kv.recurrent) {
-        // pure attention model: rolling back KV [n_past, -1) is exact
-        return llama_kv_cache_seq_rm(kv, seq_id, n_past, -1);
+        // pure attention model: KV trim alone is exact
+        return llama_kv_cache_seq_rm(kv, seq_id, n_past + step + 1, -1);
     }
     if (llm_arch_is_dsv4(ctx->model.arch)) {
         return false;
@@ -13555,22 +13556,25 @@ bool llama_spec_ckpt_rollback_pre_batch(
             if (!ckpt.conv_windows.empty()) {
                 return false;
             }
-            if (!kv.per_step_restore(ctx->sched, ckpt_type, -1, (uint32_t) seq_id)) {
+            if (!kv.per_step_restore(ctx->sched, ckpt_type, step, (uint32_t) seq_id)) {
                 return false;
             }
             if (kv.recurrent && (uint32_t) seq_id < kv.size) {
-                kv.cells[seq_id].pos = n_past - 1;
+                kv.cells[seq_id].pos = n_past + step;
             }
-            return llama_kv_cache_seq_rm(kv, seq_id, n_past, -1);
+            return llama_kv_cache_seq_rm(kv, seq_id, n_past + step + 1, -1);
         }
         case LLAMA_SPEC_CKPT_GPU_FALLBACK: {
+            if (step != -1) {
+                return false;
+            }
             if (!kv.checkpoint_restore(ctx->sched, ckpt_type)) {
                 return false;
             }
             return llama_kv_cache_seq_rm(kv, seq_id, n_past, -1);
         }
         case LLAMA_SPEC_CKPT_CPU: {
-            if (ckpt.cpu_state_data.empty()) {
+            if (step != -1 || ckpt.cpu_state_data.empty()) {
                 return false;
             }
             llama_state_seq_set_data(
@@ -13581,6 +13585,14 @@ bool llama_spec_ckpt_rollback_pre_batch(
         default:
             return false;
     }
+}
+
+bool llama_spec_ckpt_rollback_pre_batch(
+        struct llama_context * ctx,
+        llama_ckpt_data ckpt_type,
+        llama_seq_id seq_id,
+        llama_pos n_past) {
+    return llama_spec_ckpt_rollback_to_step(ctx, ckpt_type, seq_id, n_past, -1);
 }
 
 void llama_spec_ckpt_discard(struct llama_context * ctx, llama_ckpt_data ckpt_type) {
@@ -16178,6 +16190,20 @@ void llama_set_lazy_exact_replay_range(
     if (ctx != nullptr && ctx->moe_cache) {
         ctx->moe_cache->set_lazy_exact_replay(active, tok_begin, tok_end);
     }
+}
+
+void llama_set_lazy_exact_replay_rd(struct llama_context * ctx, int32_t rd_override) {
+    if (ctx != nullptr && ctx->moe_cache) {
+        ctx->moe_cache->set_lazy_exact_replay_rd(rd_override);
+    }
+}
+
+size_t llama_prefetch_lazy_exact_experts(
+        struct llama_context * ctx, int32_t tok_begin, int32_t tok_end) {
+    if (ctx == nullptr || !ctx->moe_cache) {
+        return 0;
+    }
+    return ctx->moe_cache->prefetch_lazy_exact_experts(tok_begin, tok_end);
 }
 
 bool llama_get_lazy_exact_drop_stats(
