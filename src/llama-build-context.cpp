@@ -2021,6 +2021,9 @@ llm_expert_gating_func_type   gating_op,
     if (graph) {
         ggml_build_forward_expand(graph, weights);
     }
+    if (lctx.moe_cache) {
+        lctx.moe_cache->set_router_weights(il, weights);
+    }
 
     auto cache_lookup = llama_moe_cache_graph_detail::lookup(ctx, lctx, cb, il, n_tokens,
             n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps,
