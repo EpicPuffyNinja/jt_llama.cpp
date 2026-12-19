@@ -83,6 +83,9 @@ public:
     cpu_share_maps get_cpu_share_maps(int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
     void begin_compute(bool track_single_token_decode);
     void set_spec_verify(bool active);
+    void set_lazy_exact_replay(bool active, int32_t tok_begin = 0, int32_t tok_end = INT32_MAX);
+    void set_router_weights(int32_t il, ggml_tensor * weights);
+    bool get_last_drop_stats(llama_lazy_exact_drop_stats * out) const;
     bool lookahead_enabled() const;
     bool lookahead_graph_active() const;
     bool can_lookahead(int32_t il, int32_t next_il) const;

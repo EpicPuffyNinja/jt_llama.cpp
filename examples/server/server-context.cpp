@@ -5274,13 +5274,17 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
 
         bool has_spec_verify = false;
         bool has_non_spec_tokens = false;
-        for (const auto & slot : slots) {
+        int  n_spec_verify_slots = 0;
+        server_slot * single_spec_slot = nullptr;
+        for (auto & slot : slots) {
             if (!slot.is_processing()) {
                 continue;
             }
             if (slot.i_batch_dft.size() > 1 &&
                     slot.i_batch_dft.front() >= i && slot.i_batch_dft.back() < i + n_tokens) {
                 has_spec_verify = true;
+                ++n_spec_verify_slots;
+                single_spec_slot = &slot;
             } else if (slot.i_batch >= i && slot.i_batch < i + n_tokens) {
                 has_non_spec_tokens = true;
             } else if (slot.prompt_batch_i0 >= 0 &&
@@ -5289,12 +5293,42 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             }
         }
         const bool spec_verify_batch = has_spec_verify && !has_non_spec_tokens;
-        if (spec_verify_batch) {
-            llama_set_spec_verify(ctx, true);
-        }
-        const int ret = server_decode(ctx, batch_view);
-        if (spec_verify_batch) {
-            llama_set_spec_verify(ctx, false);
+        int ret = 0;
+        if (spec_verify_batch && n_spec_verify_slots == 1 && single_spec_slot != nullptr && single_spec_slot->spec != nullptr) {
+            auto & s = *single_spec_slot;
+            std::vector<int> rel_indices;
+            rel_indices.reserve(s.i_batch_dft.size());
+            for (int idx : s.i_batch_dft) {
+                rel_indices.push_back(idx - (int) i);
+            }
+            const int32_t n_pre_spec_tokens = std::max<int32_t>(0,
+                    s.cache_tokens.n_tokens() - (int32_t) (s.drafted.size() + 1));
+            const common_speculative_checkpoint * ckpt = common_speculative_get_checkpoint(s.spec);
+            const llama_pos n_past_pre = (ckpt != nullptr && ckpt->valid)
+                    ? ckpt->n_past
+                    : s.cache_tokens.pos_next(n_pre_spec_tokens);
+            const auto & hist_tokens = s.cache_tokens.get_text_tokens_for_spec(spec_text_scratch);
+            ret = common_speculative_lazy_exact_verify(
+                    ctx,
+                    batch_view,
+                    s.id,
+                    n_past_pre,
+                    rel_indices,
+                    s.drafted,
+                    hist_tokens,
+                    (size_t) n_pre_spec_tokens,
+                    s.sampled,
+                    [this](llama_context * c, const llama_batch & b) {
+                        return server_decode(c, b);
+                    });
+        } else {
+            if (spec_verify_batch) {
+                llama_set_spec_verify(ctx, true);
+            }
+            ret = server_decode(ctx, batch_view);
+            if (spec_verify_batch) {
+                llama_set_spec_verify(ctx, false);
+            }
         }
         if (ret != 0) {
             if (n_batch == 1 || ret < 0) {

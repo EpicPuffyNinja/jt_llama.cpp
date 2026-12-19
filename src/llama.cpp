@@ -2718,8 +2718,8 @@ bool llama_kv_cache::per_step_alloc_replay(const llama_model & model, int max_to
     const int64_t input_floats = max_save * (2 * head_dim * n_heads_kq + head_dim * n_heads + 2 * n_heads);
     const int64_t scratch_floats = head_dim * n_heads * max_save;
 
-    // one compact GPU buffer for S_0 + packed inputs + conv states + shared scratch_out
-    const size_t n_gpu_tensors = 3 * rec_layers.size() + 1;
+    // one compact GPU buffer for S_0 + packed inputs + conv states + pre-batch conv0 + shared scratch_out
+    const size_t n_gpu_tensors = 4 * rec_layers.size() + 1;
     ggml_context * ctx_gpu = ggml_init({ n_gpu_tensors * ggml_tensor_overhead(), NULL, true });
     if (!ctx_gpu) {
         ckpt.release_per_step();
@@ -2728,13 +2728,16 @@ bool llama_kv_cache::per_step_alloc_replay(const llama_model & model, int max_to
     std::vector<ggml_tensor *> s0_tensors(n_layer, nullptr);
     std::vector<ggml_tensor *> inp_tensors(n_layer, nullptr);
     std::vector<ggml_tensor *> conv_tensors(n_layer, nullptr);
+    std::vector<ggml_tensor *> conv0_tensors(n_layer, nullptr);
     for (uint32_t il : rec_layers) {
-        s0_tensors[il]   = ggml_new_tensor_1d(ctx_gpu, GGML_TYPE_F32, ssm_state_dim);
-        inp_tensors[il]  = ggml_new_tensor_1d(ctx_gpu, GGML_TYPE_F32, input_floats);
-        conv_tensors[il] = ggml_new_tensor_1d(ctx_gpu, GGML_TYPE_F32, (int64_t) max_tokens * conv_state_dim);
-        ggml_format_name(s0_tensors[il],   "per_step_replay_s0_l%u",   il);
-        ggml_format_name(inp_tensors[il],  "per_step_replay_inp_l%u",  il);
-        ggml_format_name(conv_tensors[il], "per_step_replay_conv_l%u", il);
+        s0_tensors[il]    = ggml_new_tensor_1d(ctx_gpu, GGML_TYPE_F32, ssm_state_dim);
+        inp_tensors[il]   = ggml_new_tensor_1d(ctx_gpu, GGML_TYPE_F32, input_floats);
+        conv_tensors[il]  = ggml_new_tensor_1d(ctx_gpu, GGML_TYPE_F32, (int64_t) max_tokens * conv_state_dim);
+        conv0_tensors[il] = ggml_new_tensor_1d(ctx_gpu, GGML_TYPE_F32, conv_state_dim);
+        ggml_format_name(s0_tensors[il],    "per_step_replay_s0_l%u",    il);
+        ggml_format_name(inp_tensors[il],   "per_step_replay_inp_l%u",   il);
+        ggml_format_name(conv_tensors[il],  "per_step_replay_conv_l%u",  il);
+        ggml_format_name(conv0_tensors[il], "per_step_replay_conv0_l%u", il);
     }
     ggml_tensor * scratch_out = ggml_new_tensor_1d(ctx_gpu, GGML_TYPE_F32, scratch_floats);
     ggml_format_name(scratch_out, "per_step_replay_scratch_out");
@@ -2760,6 +2763,7 @@ bool llama_kv_cache::per_step_alloc_replay(const llama_model & model, int max_to
     }
     ckpt.per_step_ctxs.push_back(ctx_alias);
     ckpt.per_step_replay_metas.assign(n_layer, { 0u, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0 });
+    ckpt.per_step_conv0_metas.assign(n_layer, { 0u, nullptr, 0 });
 
     for (uint32_t il : rec_layers) {
         ggml_tensor * t_ssm = ggml_new_tensor_1d(ctx_alias, GGML_TYPE_F32, max_save * ssm_state_dim);
@@ -2779,6 +2783,13 @@ bool llama_kv_cache::per_step_alloc_replay(const llama_model & model, int max_to
             repeat_type,
         };
         t_ssm->extra = &ckpt.per_step_replay_metas[il];
+
+        ckpt.per_step_conv0_metas[il] = {
+            GGML_PER_STEP_CONV0_MAGIC,
+            (float *) conv0_tensors[il]->data,
+            (size_t) conv_state_dim * sizeof(float),
+        };
+        conv_tensors[il]->extra = &ckpt.per_step_conv0_metas[il];
 
         ckpt.per_step_ssm[il].push_back(t_ssm);
         ckpt.per_step_conv[il].push_back(conv_tensors[il]);
@@ -3184,7 +3195,7 @@ static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backen
     auto dst_backend = ggml_backend_sched_get_tensor_backend(sched, s_l);
     const size_t slot_off = slot * s_l->nb[1];
 #ifdef GGML_USE_CUDA
-    // replay delta_net_recurrent_f32 from S_0 on GPU + D2D conv restore
+    // replay delta_net_recurrent_f32 from S_0 on GPU + D2D conv restore (step == -1 restores pre-batch S_0/conv0)
     if (per_step_ssm->extra) {
         const uint32_t magic = *(const uint32_t *) per_step_ssm->extra;
         if (magic == GGML_PER_STEP_REPLAY_MAGIC) {
@@ -3198,7 +3209,15 @@ static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backen
             dst.nb[1] = dst.nb[2] = dst.nb[3] = ssm_bytes + conv_bytes;
             dst.data  = (char *) s_l->data + slot_off;
             auto src = dst;
-            src.data  = (char *) per_step_conv->data + (size_t) step * conv_bytes;
+            if (step < 0) {
+                GGML_ASSERT(per_step_conv->extra != nullptr &&
+                        *(const uint32_t *) per_step_conv->extra == GGML_PER_STEP_CONV0_MAGIC);
+                const auto * c0 = (const struct ggml_per_step_conv0_meta *) per_step_conv->extra;
+                GGML_ASSERT(c0->conv0_gpu != nullptr && c0->conv_bytes == conv_bytes);
+                src.data = c0->conv0_gpu;
+            } else {
+                src.data = (char *) per_step_conv->data + (size_t) step * conv_bytes;
+            }
             ggml_backend_tensor_copy_async(dst_backend, dst_backend, &src, &dst);
             backends_to_sync.insert(dst_backend);
             return;
@@ -3241,8 +3260,18 @@ static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backen
 bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data ckpt_type, int step, uint32_t slot) {
     auto & ckpt = llama_get_ckpt(ckpt_type);
     if (ckpt.per_step_ssm.empty() || ckpt.per_step_max_allocated <= 1 ||
-            step < 0 || step >= ckpt.per_step_max_allocated - 1) {
+            step < -1 || step >= ckpt.per_step_max_allocated - 1) {
         return false;
+    }
+    if (step == -1) {
+        if (!ckpt.per_step_is_replay) {
+            return false;
+        }
+        for (const auto & v : ckpt.per_step_ple) {
+            if (!v.empty()) {
+                return false;
+            }
+        }
     }
 
     std::unordered_set<ggml_backend_t> backends_to_sync;
@@ -13497,6 +13526,63 @@ bool llama_spec_ckpt_restore(struct llama_context * ctx, llama_ckpt_data ckpt_ty
     return llama_spec_ckpt_restore_ex(ctx, ckpt_type, seq_id, n_past, accepted_step) != LLAMA_SPEC_CKPT_RESTORE_FAILED;
 }
 
+bool llama_spec_ckpt_rollback_pre_batch(
+        struct llama_context * ctx,
+        llama_ckpt_data ckpt_type,
+        llama_seq_id seq_id,
+        llama_pos n_past) {
+    if (ctx == nullptr || seq_id < 0) {
+        return false;
+    }
+    auto & kv = ctx->kv_self;
+    bool has_recurrent_state = false;
+    for (const auto * t : kv.s_l) {
+        if (t != nullptr) {
+            has_recurrent_state = true;
+            break;
+        }
+    }
+    if (!has_recurrent_state && !kv.recurrent) {
+        // pure attention model: rolling back KV [n_past, -1) is exact
+        return llama_kv_cache_seq_rm(kv, seq_id, n_past, -1);
+    }
+    if (llm_arch_is_dsv4(ctx->model.arch)) {
+        return false;
+    }
+    auto & ckpt = kv.llama_get_ckpt(ckpt_type);
+    switch (ckpt.selected_spec_mode) {
+        case LLAMA_SPEC_CKPT_PER_STEP: {
+            if (!ckpt.conv_windows.empty()) {
+                return false;
+            }
+            if (!kv.per_step_restore(ctx->sched, ckpt_type, -1, (uint32_t) seq_id)) {
+                return false;
+            }
+            if (kv.recurrent && (uint32_t) seq_id < kv.size) {
+                kv.cells[seq_id].pos = n_past - 1;
+            }
+            return llama_kv_cache_seq_rm(kv, seq_id, n_past, -1);
+        }
+        case LLAMA_SPEC_CKPT_GPU_FALLBACK: {
+            if (!kv.checkpoint_restore(ctx->sched, ckpt_type)) {
+                return false;
+            }
+            return llama_kv_cache_seq_rm(kv, seq_id, n_past, -1);
+        }
+        case LLAMA_SPEC_CKPT_CPU: {
+            if (ckpt.cpu_state_data.empty()) {
+                return false;
+            }
+            llama_state_seq_set_data(
+                    ctx, ckpt.cpu_state_data.data(), ckpt.cpu_state_data.size(),
+                    seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            return llama_kv_cache_seq_rm(kv, seq_id, n_past, -1);
+        }
+        default:
+            return false;
+    }
+}
+
 void llama_spec_ckpt_discard(struct llama_context * ctx, llama_ckpt_data ckpt_type) {
     auto & kv = ctx->kv_self;
     auto & ckpt = kv.llama_get_ckpt(ckpt_type);
@@ -16079,6 +16165,28 @@ void llama_set_spec_verify(struct llama_context * ctx, bool active) {
             ctx->moe_cache->set_spec_verify(active);
         }
     }
+}
+
+void llama_set_lazy_exact_replay(struct llama_context * ctx, bool active) {
+    if (ctx != nullptr && ctx->moe_cache) {
+        ctx->moe_cache->set_lazy_exact_replay(active, 0, INT32_MAX);
+    }
+}
+
+void llama_set_lazy_exact_replay_range(
+        struct llama_context * ctx, bool active, int32_t tok_begin, int32_t tok_end) {
+    if (ctx != nullptr && ctx->moe_cache) {
+        ctx->moe_cache->set_lazy_exact_replay(active, tok_begin, tok_end);
+    }
+}
+
+bool llama_get_lazy_exact_drop_stats(
+        const struct llama_context * ctx,
+        struct llama_lazy_exact_drop_stats * out) {
+    if (ctx == nullptr || out == nullptr || !ctx->moe_cache) {
+        return false;
+    }
+    return ctx->moe_cache->get_last_drop_stats(out);
 }
 
 int32_t llama_decode(

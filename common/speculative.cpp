@@ -13,8 +13,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -3642,6 +3646,577 @@ int32_t mtp_update_kv_cache(struct llama_context * ctx, const llama_batch& batch
     return ret;
 }
 
+namespace {
+
+struct jt_logit_metrics {
+    llama_token top1_id = LLAMA_TOKEN_NULL;
+    llama_token top2_id = LLAMA_TOKEN_NULL;
+    float top1_val = -INFINITY;
+    float top2_val = -INFINITY;
+    float margin   = 0.0f;
+    float entropy  = 0.0f;
+    float p1       = 1.0f;
+    float p_draft  = 0.0f;
+    float log_z    = 0.0f;
+};
+
+static jt_logit_metrics jt_analyze_logits_row(const float * logits, int n_vocab, llama_token draft_tok) {
+    jt_logit_metrics m;
+    if (!logits || n_vocab <= 0) return m;
+
+    float v1 = -std::numeric_limits<float>::infinity();
+    float v2 = -std::numeric_limits<float>::infinity();
+    int   i1 = 0;
+    int   i2 = 0;
+    for (int v = 0; v < n_vocab; ++v) {
+        const float z = logits[v];
+        if (z > v1) {
+            v2 = v1; i2 = i1;
+            v1 = z;  i1 = v;
+        } else if (z > v2) {
+            v2 = z;  i2 = v;
+        }
+    }
+    m.top1_id  = (llama_token) i1;
+    m.top2_id  = (llama_token) i2;
+    m.top1_val = v1;
+    m.top2_val = v2;
+    m.margin   = std::isfinite(v2) ? (v1 - v2) : 100.0f;
+
+    // 2nd pass skips terms > 20 nats below max (exp(-20) ~ 2e-9)
+    double sum_w  = 0.0;
+    double sum_uw = 0.0;
+    const float cutoff = v1 - 20.0f;
+    for (int v = 0; v < n_vocab; ++v) {
+        const float z = logits[v];
+        if (z >= cutoff) {
+            const double u = (double) (z - v1);
+            const double w = std::exp(u);
+            sum_w  += w;
+            sum_uw += u * w;
+        }
+    }
+    if (sum_w > 0.0) {
+        const double lz = std::log(sum_w);
+        m.log_z   = (float) lz;
+        m.p1      = (float) (1.0 / sum_w);
+        m.entropy = (float) std::max(0.0, lz - sum_uw / sum_w);
+        if (draft_tok >= 0 && draft_tok < n_vocab) {
+            const float ud = logits[draft_tok] - v1;
+            m.p_draft = (ud >= -20.0f) ? (float) (std::exp((double) ud) / sum_w) : 0.0f;
+        }
+    }
+    return m;
+}
+
+static double jt_kl_exact_vs_fast(
+        const float * exact_logits, const jt_logit_metrics & em,
+        const float * fast_logits,  const jt_logit_metrics & fm,
+        int n_vocab) {
+    if (!exact_logits || !fast_logits || n_vocab <= 0) return 0.0;
+    const float cutoff = em.top1_val - 20.0f;
+    double sum_w = 0.0;
+    double kl    = 0.0;
+    for (int v = 0; v < n_vocab; ++v) {
+        const float ze = exact_logits[v];
+        if (ze >= cutoff) {
+            const double ue = (double) (ze - em.top1_val);
+            const double w  = std::exp(ue);
+            const double log_pe = ue - (double) em.log_z;
+            const double uf = std::max(-40.0, (double) (fast_logits[v] - fm.top1_val));
+            const double log_pf = uf - (double) fm.log_z;
+            sum_w += w;
+            kl    += w * (log_pe - log_pf);
+        }
+    }
+    return sum_w > 0.0 ? std::max(0.0, kl / sum_w) : 0.0;
+}
+
+static float jt_prob_of_token(const float * logits, const jt_logit_metrics & m, int n_vocab, llama_token tok) {
+    if (!logits || tok < 0 || tok >= n_vocab) return 0.0f;
+    const float u = logits[tok] - m.top1_val;
+    return (u >= -20.0f) ? (float) std::exp((double) u - (double) m.log_z) : 0.0f;
+}
+
+static bool jt_detect_tail_loop(
+        const llama_tokens & recent,
+        size_t recent_limit,
+        llama_token sampled_before,
+        const std::vector<llama_token> & proposed) {
+    const size_t n_hist = std::min(recent.size(), recent_limit);
+    const size_t keep_hist = std::min<size_t>(n_hist, 256);
+    std::vector<llama_token> tail;
+    tail.reserve(keep_hist + 1 + proposed.size());
+    if (keep_hist > 0) {
+        const size_t start = n_hist - keep_hist;
+        tail.insert(tail.end(), recent.begin() + (ptrdiff_t) start, recent.begin() + (ptrdiff_t) n_hist);
+    }
+    if (sampled_before != LLAMA_TOKEN_NULL && (tail.empty() || tail.back() != sampled_before)) {
+        tail.push_back(sampled_before);
+    }
+    tail.insert(tail.end(), proposed.begin(), proposed.end());
+    const size_t N = tail.size();
+    if (N < 16) return false;
+    for (size_t P = 4; P <= 96; ++P) {
+        const size_t reps = (P <= 12) ? 3 : 2;
+        if (N < P * reps) continue;
+        bool match = true;
+        for (size_t k = 0; k < P * (reps - 1); ++k) {
+            if (tail[N - 1 - k] != tail[N - 1 - k - P]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+struct jt_lazy_exact_controller {
+    bool enabled      = false;
+    bool force_replay = false;
+    bool trace_mode   = false;
+    bool loop_enabled = true;
+    bool debug        = false;
+    enum class drop_metric { auto_mass_or_r0, r0, r01, all, mass };
+    drop_metric metric = drop_metric::r0;
+    enum class replay_scope { all, prefix, fork };
+    replay_scope scope = replay_scope::fork;
+
+    float tau_rej_ratio   = 0.38f; // rej_dr0 / (rej_margin + 0.5) >= tau
+    float tau_rej_score   = -1.0f; // rej_H * rej_dr0 >= tau
+    float tau_pos0_margin = 0.80f; // pos0_margin < tau && pos0_dr0 >= tau_pos0_drop
+    float tau_pos0_drop   = 0.15f;
+    float tau_score       = -1.0f; // max_i(H_i * drop_i)
+    float tau_margin      = -1.0f; // min_margin < tau && max_drop >= tau_drop_min
+    float tau_entropy     = -1.0f; // max_H > tau && max_drop >= tau_drop_min
+    float tau_drop_min    = 0.25f;
+    float tau_blind_drop  = -1.0f; // unconditional max_drop >= tau
+    float tau_reject_drop = -1.0f; // greedy_acc == 0 && max_drop >= tau
+    int   cooldown_trig   = 0;
+    int   cooldown_loop   = 3;
+    int   cooldown_rem    = 0;
+
+    std::ofstream trace_out;
+    uint64_t rounds         = 0;
+    uint64_t replays        = 0;
+    uint64_t trig_force     = 0;
+    uint64_t trig_rej_ratio = 0;
+    uint64_t trig_rej_score = 0;
+    uint64_t trig_pos0      = 0;
+    uint64_t trig_score     = 0;
+    uint64_t trig_margin    = 0;
+    uint64_t trig_entropy   = 0;
+    uint64_t trig_blind     = 0;
+    uint64_t trig_reject    = 0;
+    uint64_t trig_loop      = 0;
+    uint64_t trig_cooldown  = 0;
+    uint64_t rollback_fails = 0;
+    uint64_t fast_us        = 0;
+    uint64_t rollback_us    = 0;
+    uint64_t replay_us      = 0;
+
+    jt_lazy_exact_controller() {
+        auto env_f = [](const char * name, float def_v) {
+            const char * e = std::getenv(name);
+            return (e && *e) ? std::strtof(e, nullptr) : def_v;
+        };
+        auto env_i = [](const char * name, int def_v) {
+            const char * e = std::getenv(name);
+            return (e && *e) ? std::atoi(e) : def_v;
+        };
+        enabled      = env_i("JT_LAZY_EXACT", 0) != 0;
+        force_replay = env_i("JT_LAZY_EXACT_FORCE_REPLAY", 0) != 0;
+        loop_enabled = env_i("JT_LAZY_EXACT_LOOP", 1) != 0;
+        debug        = env_i("JT_LAZY_EXACT_DEBUG", 0) != 0;
+        tau_rej_ratio   = env_f("JT_LAZY_EXACT_REJ_RATIO", 0.38f);
+        tau_rej_score   = env_f("JT_LAZY_EXACT_REJ_SCORE", -1.0f);
+        tau_pos0_margin = env_f("JT_LAZY_EXACT_POS0_MARGIN", 0.80f);
+        tau_pos0_drop   = env_f("JT_LAZY_EXACT_POS0_DROP", 0.15f);
+        tau_score       = env_f("JT_LAZY_EXACT_SCORE", -1.0f);
+        tau_margin      = env_f("JT_LAZY_EXACT_MARGIN", -1.0f);
+        tau_entropy     = env_f("JT_LAZY_EXACT_ENTROPY", -1.0f);
+        tau_drop_min    = env_f("JT_LAZY_EXACT_DROP_MIN", 0.25f);
+        tau_blind_drop  = env_f("JT_LAZY_EXACT_BLIND_DROP", -1.0f);
+        tau_reject_drop = env_f("JT_LAZY_EXACT_REJECT_DROP", -1.0f);
+        cooldown_trig   = std::max(0, env_i("JT_LAZY_EXACT_COOLDOWN", 0));
+        cooldown_loop   = std::max(0, env_i("JT_LAZY_EXACT_LOOP_COOLDOWN", 3));
+        if (const char * em = std::getenv("JT_LAZY_EXACT_DROP_METRIC"); em && *em) {
+            if (std::strcmp(em, "r0") == 0) metric = drop_metric::r0;
+            else if (std::strcmp(em, "r01") == 0) metric = drop_metric::r01;
+            else if (std::strcmp(em, "all") == 0) metric = drop_metric::all;
+            else if (std::strcmp(em, "mass") == 0) metric = drop_metric::mass;
+            else if (std::strcmp(em, "auto") == 0) metric = drop_metric::auto_mass_or_r0;
+        }
+        if (const char * es = std::getenv("JT_LAZY_EXACT_SCOPE"); es && *es) {
+            if (std::strcmp(es, "all") == 0) scope = replay_scope::all;
+            else if (std::strcmp(es, "prefix") == 0) scope = replay_scope::prefix;
+            else if (std::strcmp(es, "fork") == 0) scope = replay_scope::fork;
+        }
+        if (const char * et = std::getenv("JT_LAZY_EXACT_TRACE"); et && *et) {
+            trace_out.open(et, std::ios::out | std::ios::trunc);
+            if (trace_out.is_open()) {
+                trace_mode = true;
+            }
+        }
+    }
+
+    ~jt_lazy_exact_controller() {
+        if (trace_out.is_open()) {
+            trace_out.flush();
+            trace_out.close();
+        }
+        if (rounds > 0) {
+            std::fprintf(stderr,
+                "jt_lazy_exact: rounds=%llu replays=%llu (%.1f%%) [force=%llu rej_r=%llu rej_s=%llu pos0=%llu score=%llu margin=%llu entropy=%llu blind=%llu reject=%llu loop=%llu cooldown=%llu rb_fail=%llu] fast_s=%.3f rollback_ms=%.2f replay_s=%.3f\n",
+                (unsigned long long) rounds,
+                (unsigned long long) replays,
+                100.0 * (double) replays / (double) rounds,
+                (unsigned long long) trig_force,
+                (unsigned long long) trig_rej_ratio,
+                (unsigned long long) trig_rej_score,
+                (unsigned long long) trig_pos0,
+                (unsigned long long) trig_score,
+                (unsigned long long) trig_margin,
+                (unsigned long long) trig_entropy,
+                (unsigned long long) trig_blind,
+                (unsigned long long) trig_reject,
+                (unsigned long long) trig_loop,
+                (unsigned long long) trig_cooldown,
+                (unsigned long long) rollback_fails,
+                fast_us / 1e6,
+                rollback_us / 1e3,
+                replay_us / 1e6);
+        }
+    }
+
+    bool active() const {
+        return enabled || force_replay || trace_mode;
+    }
+
+    float select_drop(const llama_lazy_exact_drop_stats & ds, int idx) const {
+        if (ds.n_gated_layers <= 0 || idx < 0 || idx >= 16) return 0.0f;
+        const float gl = (float) ds.n_gated_layers;
+        const float r0 = (float) ds.drop_r0[(size_t) idx] / gl;
+        const float r01 = (float) ds.drop_r01[(size_t) idx] / (2.0f * gl);
+        const float all = (ds.n_expert_used > 0)
+                ? (float) ds.drop_all[(size_t) idx] / ((float) ds.n_expert_used * gl)
+                : 0.0f;
+        const float mass = ds.has_mass ? (ds.drop_mass[(size_t) idx] / gl) : r0;
+        switch (metric) {
+            case drop_metric::r0:   return r0;
+            case drop_metric::r01:  return r01;
+            case drop_metric::all:  return all;
+            case drop_metric::mass: return mass;
+            default:                return ds.has_mass ? mass : r0;
+        }
+    }
+};
+
+static jt_lazy_exact_controller & jt_lazy_exact_ctrl() {
+    static jt_lazy_exact_controller ctrl;
+    return ctrl;
+}
+
+} // namespace
+
+int common_speculative_lazy_exact_verify(
+        llama_context * ctx,
+        const llama_batch & verify_batch,
+        llama_seq_id seq_id,
+        llama_pos n_past_pre_spec,
+        const std::vector<int> & verify_indices,
+        const llama_tokens & draft,
+        const llama_tokens & recent_tokens,
+        size_t recent_limit,
+        llama_token sampled_before,
+        std::function<int(llama_context *, const llama_batch &)> decode_fn) {
+    auto run_decode = [&](const llama_batch & b) -> int {
+        return decode_fn ? decode_fn(ctx, b) : llama_decode(ctx, b);
+    };
+
+    auto & ctrl = jt_lazy_exact_ctrl();
+    if (!ctrl.active() || verify_indices.empty()) {
+        llama_set_spec_verify(ctx, true);
+        const int rc = run_decode(verify_batch);
+        llama_set_spec_verify(ctx, false);
+        return rc;
+    }
+
+    ++ctrl.rounds;
+
+    // during cooldown, run directly in blocking exact mode without wasting an optimistic pass
+    if (!ctrl.trace_mode && !ctrl.force_replay && ctrl.cooldown_rem > 0) {
+        --ctrl.cooldown_rem;
+        ++ctrl.replays;
+        ++ctrl.trig_cooldown;
+        const int64_t t0 = ggml_time_us();
+        llama_set_lazy_exact_replay(ctx, true);
+        llama_set_spec_verify(ctx, true);
+        const int rc = run_decode(verify_batch);
+        llama_set_spec_verify(ctx, false);
+        llama_set_lazy_exact_replay(ctx, false);
+        ctrl.replay_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t0);
+        return rc;
+    }
+
+    // Pass 1: optimistic fast decode
+    const int64_t t_fast0 = ggml_time_us();
+    llama_set_spec_verify(ctx, true);
+    const int rc1 = run_decode(verify_batch);
+    llama_set_spec_verify(ctx, false);
+    const int64_t fast_dt = std::max<int64_t>(0, ggml_time_us() - t_fast0);
+    ctrl.fast_us += (uint64_t) fast_dt;
+    if (rc1 != 0) {
+        return rc1;
+    }
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    llama_lazy_exact_drop_stats ds = {};
+    const bool have_ds = llama_get_lazy_exact_drop_stats(ctx, &ds);
+
+    const size_t n_pos = verify_indices.size();
+    std::vector<jt_logit_metrics> fast_m;
+    fast_m.reserve(n_pos);
+    std::vector<llama_token> proposed;
+    proposed.reserve(n_pos);
+
+    int greedy_acc = 0;
+    for (size_t i = 0; i < n_pos; ++i) {
+        const float * logits = llama_get_logits_ith(ctx, verify_indices[i]);
+        const llama_token dtok = (i < draft.size()) ? draft[i] : LLAMA_TOKEN_NULL;
+        const jt_logit_metrics m = jt_analyze_logits_row(logits, n_vocab, dtok);
+        fast_m.push_back(m);
+        proposed.push_back(m.top1_id);
+        if (i < draft.size() && m.top1_id == draft[i]) {
+            ++greedy_acc;
+        } else {
+            break;
+        }
+    }
+    const size_t n_checked = fast_m.size();
+
+    float min_margin   = 1e9f;
+    float max_H        = 0.0f;
+    float min_p1       = 1.0f;
+    float max_drop_sel = 0.0f;
+    float max_drop_r0  = 0.0f;
+    float max_drop_r01 = 0.0f;
+    float max_drop_all = 0.0f;
+    float max_drop_ms  = 0.0f;
+    float max_score    = 0.0f;
+    float mean_drop_r0 = 0.0f;
+    const float gl = (have_ds && ds.n_gated_layers > 0) ? (float) ds.n_gated_layers : 1.0f;
+
+    for (size_t i = 0; i < n_checked; ++i) {
+        const auto & m = fast_m[i];
+        min_margin = std::min(min_margin, m.margin);
+        max_H      = std::max(max_H, m.entropy);
+        min_p1     = std::min(min_p1, m.p1);
+        if (have_ds && ds.n_gated_layers > 0 && i < 16) {
+            const float dsel = ctrl.select_drop(ds, (int) i);
+            const float dr0  = (float) ds.drop_r0[i] / gl;
+            const float dr01 = (float) ds.drop_r01[i] / (2.0f * gl);
+            const float dall = (ds.n_expert_used > 0) ? (float) ds.drop_all[i] / ((float) ds.n_expert_used * gl) : 0.0f;
+            const float dms  = ds.has_mass ? (ds.drop_mass[i] / gl) : dr0;
+            max_drop_sel = std::max(max_drop_sel, dsel);
+            max_drop_r0  = std::max(max_drop_r0,  dr0);
+            max_drop_r01 = std::max(max_drop_r01, dr01);
+            max_drop_all = std::max(max_drop_all, dall);
+            max_drop_ms  = std::max(max_drop_ms,  dms);
+            mean_drop_r0 += dr0;
+            max_score    = std::max(max_score, m.entropy * dsel);
+        }
+    }
+    if (n_checked > 0) {
+        mean_drop_r0 /= (float) n_checked;
+    }
+
+    const bool loop_hit = ctrl.loop_enabled &&
+            jt_detect_tail_loop(recent_tokens, recent_limit, sampled_before, proposed);
+
+    if (ctrl.trace_mode) {
+        // save fast logits for checked prefix before rollback so we can measure exact KL and p_exact(fast_tok)
+        std::vector<std::vector<float>> saved_fast_logits(n_checked);
+        for (size_t i = 0; i < n_checked; ++i) {
+            const float * logits = llama_get_logits_ith(ctx, verify_indices[i]);
+            if (logits && n_vocab > 0) {
+                saved_fast_logits[i].assign(logits, logits + n_vocab);
+            }
+        }
+        const int64_t t_rb0 = ggml_time_us();
+        const bool rb_ok = llama_spec_ckpt_rollback_pre_batch(ctx, spec_ckpt, seq_id, n_past_pre_spec);
+        ctrl.rollback_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_rb0);
+        if (!rb_ok) {
+            ++ctrl.rollback_fails;
+            return 0;
+        }
+        const int64_t t_rp0 = ggml_time_us();
+        llama_set_lazy_exact_replay(ctx, true);
+        llama_set_spec_verify(ctx, true);
+        const int rc2 = run_decode(verify_batch);
+        llama_set_spec_verify(ctx, false);
+        llama_set_lazy_exact_replay(ctx, false);
+        ctrl.replay_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_rp0);
+        ++ctrl.replays;
+        if (rc2 != 0) {
+            return rc2;
+        }
+
+        int exact_acc = 0;
+        bool exact_open = true;
+        int first_flip = -1;
+        bool tok0_flip = false;
+        float p_exact_fast0 = 1.0f;
+        float min_p_exact_fast = 1.0f;
+        double kl_pos0 = 0.0;
+        double kl_max  = 0.0;
+        for (size_t i = 0; i < n_pos; ++i) {
+            const float * elog = llama_get_logits_ith(ctx, verify_indices[i]);
+            const llama_token dtok = (i < draft.size()) ? draft[i] : LLAMA_TOKEN_NULL;
+            const jt_logit_metrics em = jt_analyze_logits_row(elog, n_vocab, dtok);
+            if (exact_open) {
+                if (i < draft.size() && em.top1_id == draft[i]) {
+                    ++exact_acc;
+                } else {
+                    exact_open = false;
+                }
+            }
+            if (i < n_checked) {
+                const bool flip = (em.top1_id != fast_m[i].top1_id);
+                if (i == 0) tok0_flip = flip;
+                if (flip && first_flip < 0) first_flip = (int) i;
+                const float pe = jt_prob_of_token(elog, em, n_vocab, fast_m[i].top1_id);
+                if (i == 0) p_exact_fast0 = pe;
+                min_p_exact_fast = std::min(min_p_exact_fast, pe);
+                const double kl = jt_kl_exact_vs_fast(elog, em, saved_fast_logits[i].data(), fast_m[i], n_vocab);
+                if (i == 0) kl_pos0 = kl;
+                kl_max = std::max(kl_max, kl);
+            }
+            if (!exact_open && i + 1 >= n_checked) break;
+        }
+        const float pos0_dr0 = (have_ds && ds.n_gated_layers > 0) ? (float) ds.drop_r0[0] / gl : 0.0f;
+        const float pos0_dms = (have_ds && ds.n_gated_layers > 0 && ds.has_mass) ? ds.drop_mass[0] / gl : pos0_dr0;
+        const auto & m0 = fast_m[0];
+        const auto & mr = fast_m[n_checked - 1];
+        const float rej_dr0 = (have_ds && ds.n_gated_layers > 0 && n_checked - 1 < 16)
+                ? (float) ds.drop_r0[n_checked - 1] / gl : 0.0f;
+        const float rej_dms = (have_ds && ds.n_gated_layers > 0 && ds.has_mass && n_checked - 1 < 16)
+                ? ds.drop_mass[n_checked - 1] / gl : rej_dr0;
+
+        char buf[1024];
+        std::snprintf(buf, sizeof(buf),
+            "{\"round\":%llu,\"n_past\":%d,\"n_draft\":%zu,\"has_mass\":%d,\"gated_layers\":%d,"
+            "\"fast_acc\":%d,\"exact_acc\":%d,\"p_draft0\":%.5f,"
+            "\"pos0_H\":%.5f,\"pos0_margin\":%.5f,\"pos0_p1\":%.5f,\"pos0_dr0\":%.4f,\"pos0_dmass\":%.4f,"
+            "\"rej_H\":%.5f,\"rej_margin\":%.5f,\"rej_dr0\":%.4f,\"rej_dmass\":%.4f,"
+            "\"max_H\":%.5f,\"min_margin\":%.5f,\"min_p1\":%.5f,"
+            "\"max_dr0\":%.4f,\"mean_dr0\":%.4f,\"max_dr01\":%.4f,\"max_dall\":%.4f,\"max_dmass\":%.4f,\"max_score\":%.5f,"
+            "\"loop_hit\":%d,\"tok0_flip\":%d,\"prefix_flip\":%d,\"first_flip\":%d,"
+            "\"p_exact_fast0\":%.5f,\"min_p_exact_fast\":%.5f,\"kl_pos0\":%.5f,\"kl_max\":%.5f}\n",
+            (unsigned long long) ctrl.rounds, (int) n_past_pre_spec, draft.size(),
+            (int) (have_ds && ds.has_mass), have_ds ? ds.n_gated_layers : 0,
+            greedy_acc, exact_acc, m0.p_draft,
+            m0.entropy, m0.margin, m0.p1, pos0_dr0, pos0_dms,
+            mr.entropy, mr.margin, rej_dr0, rej_dms,
+            max_H, min_margin, min_p1,
+            max_drop_r0, mean_drop_r0, max_drop_r01, max_drop_all, max_drop_ms, max_score,
+            (int) loop_hit, (int) tok0_flip, (int) (first_flip >= 0), first_flip,
+            p_exact_fast0, min_p_exact_fast, kl_pos0, kl_max);
+        ctrl.trace_out << buf;
+        if ((ctrl.rounds & 15u) == 0) ctrl.trace_out.flush();
+        return 0;
+    }
+
+    const size_t rej_idx = n_checked > 0 ? (n_checked - 1) : 0;
+    const auto & m0 = fast_m[0];
+    const auto & mr = fast_m[rej_idx];
+    const float pos0_drop = (have_ds && ds.n_gated_layers > 0) ? ctrl.select_drop(ds, 0) : 0.0f;
+    const float rej_drop  = (have_ds && ds.n_gated_layers > 0 && rej_idx < 16) ? ctrl.select_drop(ds, (int) rej_idx) : 0.0f;
+    const float rej_ratio = rej_drop / (mr.margin + 0.5f);
+    const float rej_score = mr.entropy * rej_drop;
+
+    const bool r_force     = ctrl.force_replay;
+    const bool r_rej_ratio = (ctrl.tau_rej_ratio > 0.0f && rej_ratio >= ctrl.tau_rej_ratio);
+    const bool r_rej_score = (ctrl.tau_rej_score > 0.0f && rej_score >= ctrl.tau_rej_score);
+    const bool r_pos0      = (ctrl.tau_pos0_margin > 0.0f && m0.margin < ctrl.tau_pos0_margin && pos0_drop >= ctrl.tau_pos0_drop);
+    const bool r_score     = (ctrl.tau_score > 0.0f && max_score >= ctrl.tau_score);
+    const bool r_margin    = (ctrl.tau_margin > 0.0f && min_margin < ctrl.tau_margin && max_drop_sel >= ctrl.tau_drop_min);
+    const bool r_entropy   = (ctrl.tau_entropy > 0.0f && max_H > ctrl.tau_entropy && max_drop_sel >= ctrl.tau_drop_min);
+    const bool r_blind     = (ctrl.tau_blind_drop > 0.0f && max_drop_sel >= ctrl.tau_blind_drop);
+    const bool r_reject    = (ctrl.tau_reject_drop > 0.0f && greedy_acc == 0 && max_drop_sel >= ctrl.tau_reject_drop);
+    const bool r_loop      = loop_hit;
+
+    const bool need_replay = r_force || r_rej_ratio || r_rej_score || r_pos0 ||
+            r_score || r_margin || r_entropy || r_blind || r_reject || r_loop;
+    if (!need_replay) {
+        return 0;
+    }
+
+    const int64_t t_rb0 = ggml_time_us();
+    const bool rb_ok = llama_spec_ckpt_rollback_pre_batch(ctx, spec_ckpt, seq_id, n_past_pre_spec);
+    ctrl.rollback_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_rb0);
+    if (!rb_ok) {
+        ++ctrl.rollback_fails;
+        return 0;
+    }
+
+    // choose token-scoped blocking replay range to avoid fetching NVMe/RAM experts for non-fork draft tokens
+    int32_t rp_begin = 0;
+    int32_t rp_end   = INT32_MAX;
+    if (!r_force && !r_loop) {
+        const bool any_other = r_score || r_margin || r_entropy || r_blind || r_reject;
+        const bool only_rej  = (r_rej_ratio || r_rej_score) && !r_pos0 && !any_other;
+        const bool only_pos0 = r_pos0 && !(r_rej_ratio || r_rej_score) && !any_other;
+        if (ctrl.scope == jt_lazy_exact_controller::replay_scope::fork && only_rej) {
+            rp_begin = (int32_t) rej_idx;
+            rp_end   = (int32_t) rej_idx + 1;
+        } else if (ctrl.scope == jt_lazy_exact_controller::replay_scope::fork && only_pos0) {
+            rp_begin = 0;
+            rp_end   = 1;
+        } else if (ctrl.scope == jt_lazy_exact_controller::replay_scope::prefix ||
+                   ctrl.scope == jt_lazy_exact_controller::replay_scope::fork) {
+            rp_begin = 0;
+            rp_end   = (int32_t) n_checked;
+        }
+    }
+
+    const int64_t t_rp0 = ggml_time_us();
+    llama_set_lazy_exact_replay_range(ctx, true, rp_begin, rp_end);
+    llama_set_spec_verify(ctx, true);
+    const int rc2 = run_decode(verify_batch);
+    llama_set_spec_verify(ctx, false);
+    llama_set_lazy_exact_replay_range(ctx, false, 0, INT32_MAX);
+    ctrl.replay_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_rp0);
+
+    ++ctrl.replays;
+    if (r_force)     ++ctrl.trig_force;
+    if (r_rej_ratio) ++ctrl.trig_rej_ratio;
+    if (r_rej_score) ++ctrl.trig_rej_score;
+    if (r_pos0)      ++ctrl.trig_pos0;
+    if (r_score)     ++ctrl.trig_score;
+    if (r_margin)    ++ctrl.trig_margin;
+    if (r_entropy)   ++ctrl.trig_entropy;
+    if (r_blind)     ++ctrl.trig_blind;
+    if (r_reject)    ++ctrl.trig_reject;
+    if (r_loop)      ++ctrl.trig_loop;
+
+    if (r_loop && ctrl.cooldown_loop > ctrl.cooldown_rem) {
+        ctrl.cooldown_rem = ctrl.cooldown_loop;
+    } else if (!r_force && ctrl.cooldown_trig > ctrl.cooldown_rem) {
+        ctrl.cooldown_rem = ctrl.cooldown_trig;
+    }
+
+    if (ctrl.debug) {
+        std::fprintf(stderr,
+            "[jt_lazy_exact] replay #%llu round=%llu pos=%d acc=%d range=[%d,%d) rej_r=%.2f rej_s=%.2f p0_m=%.2f loop=%d\n",
+            (unsigned long long) ctrl.replays, (unsigned long long) ctrl.rounds,
+            (int) n_past_pre_spec, greedy_acc, rp_begin, rp_end == INT32_MAX ? (int) n_pos : rp_end,
+            rej_ratio, rej_score, m0.margin, (int) r_loop);
+    }
+    return rc2;
+}
+
 common_speculative_round_result common_speculative_run_round(
         common_speculative * spec,
         llama_model * model,
@@ -3756,9 +4331,16 @@ common_speculative_round_result common_speculative_run_round(
         verify_indices.push_back((int) i + 1);
     }
 
-    llama_set_spec_verify(ctx, true);
-    const int verify_rc = llama_decode(ctx, verify_batch);
-    llama_set_spec_verify(ctx, false);
+    const int verify_rc = common_speculative_lazy_exact_verify(
+            ctx,
+            verify_batch,
+            seq_id,
+            n_past,
+            verify_indices,
+            draft,
+            draft_history,
+            draft_history.size(),
+            result.sampled_before);
     if (verify_rc != 0) {
         llama_batch_free(verify_batch);
         result.failed = true;

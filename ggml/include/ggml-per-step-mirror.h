@@ -27,3 +27,12 @@ struct ggml_per_step_replay_meta {
     int32_t  n_heads_kq;
     int32_t  repeat_type;
 };
+
+// Pre-batch Conv1D state snapshot for full-batch (step = -1) rollback alongside DeltaNet S_0.
+#define GGML_PER_STEP_CONV0_MAGIC 0x54535044u
+
+struct ggml_per_step_conv0_meta {
+    uint32_t magic;
+    float *  conv0_gpu;
+    size_t   conv_bytes;
+};

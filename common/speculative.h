@@ -5,6 +5,8 @@
 #include "common.h"
 #include "spec-tuner.h"
 
+#include <functional>
+
 struct common_speculative;
 
 bool common_speculative_needs_checkpoint(const llama_model * model);
@@ -302,6 +304,20 @@ struct common_speculative_round_result {
     llama_token sampled_before = LLAMA_TOKEN_NULL;
     llama_tokens ids;
 };
+
+// Optimistic speculative verification with optional surprise-triggered rollback and exact replay
+// (enabled via JT_LAZY_EXACT=1 / JT_LAZY_EXACT_TRACE / JT_LAZY_EXACT_FORCE_REPLAY).
+int common_speculative_lazy_exact_verify(
+    llama_context * ctx,
+    const llama_batch & verify_batch,
+    llama_seq_id seq_id,
+    llama_pos n_past_pre_spec,
+    const std::vector<int> & verify_indices,
+    const llama_tokens & draft,
+    const llama_tokens & recent_tokens,
+    size_t recent_limit,
+    llama_token sampled_before,
+    std::function<int(llama_context *, const llama_batch &)> decode_fn = nullptr);
 
 common_speculative_round_result common_speculative_run_round(
     common_speculative * spec,

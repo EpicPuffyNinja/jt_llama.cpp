@@ -292,9 +292,10 @@ struct llama_kv_cache {
         bool per_step_is_host_ring = false;
         std::vector<ggml_per_step_host_mirror> per_step_host_mirrors;
 
-        // in-VRAM DeltaNet replay state (S_0 + packed inputs)
+        // in-VRAM DeltaNet replay state (S_0 + packed inputs + pre-batch conv0)
         bool per_step_is_replay = false;
         std::vector<ggml_per_step_replay_meta> per_step_replay_metas;
+        std::vector<ggml_per_step_conv0_meta>  per_step_conv0_metas;
 
         std::vector<struct ggml_context *>   shadow_ctxs;
         std::vector<ggml_backend_buffer_t>   shadow_bufs;
@@ -318,6 +319,7 @@ struct llama_kv_cache {
             per_step_host_mirrors.clear();
             per_step_is_host_ring = false;
             per_step_replay_metas.clear();
+            per_step_conv0_metas.clear();
             per_step_is_replay = false;
             per_step_ssm.clear();
             per_step_conv.clear();

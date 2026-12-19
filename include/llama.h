@@ -982,6 +982,36 @@ extern "C" {
     // flag the next llama_decode() as a speculative verification batch
     LLAMA_API void llama_set_spec_verify(struct llama_context * ctx, bool active);
 
+    // toggle blocking exact expert replay for the next llama_decode()
+    LLAMA_API void llama_set_lazy_exact_replay(struct llama_context * ctx, bool active);
+    // token-scoped blocking exact replay: only tokens in [tok_begin, tok_end) block on SSD misses
+    LLAMA_API void llama_set_lazy_exact_replay_range(
+            struct llama_context * ctx, bool active, int32_t tok_begin, int32_t tok_end);
+
+    // per-token dropped-expert telemetry from the last MoE decode pass (T <= 16)
+    struct llama_lazy_exact_drop_stats {
+        int32_t  n_tokens;
+        int32_t  n_gated_layers;
+        int32_t  n_expert_used;
+        bool     has_mass;
+        uint32_t drop_r0[16];
+        uint32_t drop_r01[16];
+        uint32_t drop_all[16];
+        float    drop_mass[16];
+    };
+
+    LLAMA_API bool llama_get_lazy_exact_drop_stats(
+            const struct llama_context * ctx,
+            struct llama_lazy_exact_drop_stats * out);
+
+    // Roll back KV + recurrent state to pre-batch (before n_past) without discarding the checkpoint,
+    // so the caller can immediately replay the same batch under exact expert execution.
+    LLAMA_API bool llama_spec_ckpt_rollback_pre_batch(
+            struct llama_context * ctx,
+            llama_ckpt_data ckpt_type,
+            llama_seq_id seq_id,
+            llama_pos n_past);
+
     // Save the current recurrent state as a speculative checkpoint.
     LLAMA_API bool llama_spec_ckpt_save(struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id);
 

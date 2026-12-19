@@ -642,7 +642,7 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 }
 
 bool ggml_cuda_delta_net_replay_restore(ggml_backend_cuda_context & ctx, void * ssm_dst, const void * replay_meta, int n_replay) {
-    if (!ssm_dst || !replay_meta || n_replay <= 0) {
+    if (!ssm_dst || !replay_meta || n_replay < 0) {
         return false;
     }
     const auto * rm = (const struct ggml_per_step_replay_meta *) replay_meta;
@@ -655,6 +655,11 @@ bool ggml_cuda_delta_net_replay_restore(ggml_backend_cuda_context & ctx, void * 
     const int64_t ms = rm->max_save_tokens;
     const int64_t nh = rm->n_heads;
     const int64_t nk = rm->n_heads_kq;
+    if (n_replay == 0) {
+        const size_t state_bytes = (size_t) hd * (size_t) hd * (size_t) nh * sizeof(float);
+        CUDA_CHECK(cudaMemcpyAsync(ssm_dst, rm->s0_gpu, state_bytes, cudaMemcpyDeviceToDevice, ctx.stream()));
+        return true;
+    }
     const int64_t qk_stride_head = hd * ms;
     const float * q_ptr = rm->inputs_gpu;
     const float * k_ptr = q_ptr + qk_stride_head * nk;
