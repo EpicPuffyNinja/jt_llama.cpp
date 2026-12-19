@@ -296,6 +296,11 @@ struct llama_moe_cache::impl {
         uint32_t epack_read_len = 0;
         size_t   epack_slot_stride = 0;
         std::vector<size_t> epack_part_offs;
+        // optional secondary .epack for dual-drive decode striping
+        bool     decode_stripe_enabled = false;
+        uint64_t decode_stripe_data_offset = 0;
+        uint64_t decode_stripe_record_stride = 0;
+        uint32_t decode_stripe_read_len = 0;
         // static pinned RAM partition for critical layers (JT_NVME_PIN_LAYERS)
         int32_t  n_ram_pin_slots = 0;
         std::vector<int32_t> ram_pin_base; // [layer_owner] -> fixed slot base >= n_ram_slots, or -1 if unpinned
@@ -470,6 +475,7 @@ struct llama_moe_cache::impl {
         int32_t  ram_slot   = -1;
         uint16_t part_idx   = 0;
         uint16_t file_idx   = 0;
+        uint8_t  drive      = 0;
         uint16_t head_pad   = 0;
         uint64_t align_offs = 0;
         uint32_t align_len  = 0;
@@ -565,6 +571,16 @@ struct llama_moe_cache::impl {
     uint64_t pp_ssd_bytes_d1      = 0;
     uint64_t pp_d0_slabs          = 0;
     uint64_t pp_d1_slabs          = 0;
+    // optional secondary .epack ring for concurrent dual-drive decode reads
+    bool     decode_stripe_enabled      = false;
+    bool     decode_stripe_was_fixed_fd = false;
+    int32_t  decode_stripe_mod          = 0;
+    llama_nvme_uring decode_stripe_ring;
+    std::vector<llama_nvme_uring::completion> decode_stripe_cqe_buf;
+    size_t   nvme_dec_d0_fills          = 0;
+    size_t   nvme_dec_d1_fills          = 0;
+    size_t   nvme_dec_d0_bytes          = 0;
+    size_t   nvme_dec_d1_bytes          = 0;
     bool     prefill_stream_enabled = true;
     int32_t  prefill_stream_min_tokens = -1; // -1 = auto (512 when streaming bank would evict >=33% of cache)
     int32_t  prefill_chunk = 256;
@@ -662,14 +678,42 @@ struct llama_moe_cache::impl {
         return nvme_ram_slot_ptr(g, rs, ip) + g.ram_head_pad[(size_t) rs * n_parts + ip];
     }
 
+    size_t nvme_decode_inflight() const {
+        return nvme_ring.inflight() + (decode_stripe_enabled ? decode_stripe_ring.inflight() : 0);
+    }
+
+    void nvme_decode_submit() {
+        nvme_ring.submit(0);
+        if (decode_stripe_enabled) {
+            decode_stripe_ring.submit(0);
+        }
+    }
+
+    bool pick_decode_stripe_drive(const group & g, int32_t e) const {
+        if (!decode_stripe_enabled || !g.decode_stripe_enabled) return false;
+        if (decode_stripe_mod > 0) {
+            return (e % decode_stripe_mod) == 0;
+        }
+        // queue-weighted dispatch across primary and secondary drives
+        const uint64_t t0 = (uint64_t) (nvme_ring.inflight() + 1) * 5ULL;
+        const uint64_t t1 = (uint64_t) (decode_stripe_ring.inflight() + 1) * 8ULL;
+        return t1 < t0;
+    }
+
     bool nvme_enqueue_expert(int32_t ig, group & g, const layer & l, int32_t e, int32_t rs, bool is_pf) {
         const size_t n_parts = l.nvme_locs.size();
         if (n_parts == 0 || rs < 0 || rs >= g.n_ram_slots) return false;
         if (g.epack_enabled) {
             g.ram_slot_inflight[(size_t) rs] = 1;
             g.ram_slot_is_pf[(size_t) rs] = is_pf ? 1 : 0;
-            const uint64_t align_offs = g.epack_data_offset +
-                    ((uint64_t) l.owner * (uint64_t) g.cache.n_expert + (uint64_t) e) * g.epack_record_stride;
+            const bool use_d1 = pick_decode_stripe_drive(g, e);
+            const uint64_t rec_idx = (uint64_t) l.owner * (uint64_t) g.cache.n_expert + (uint64_t) e;
+            const uint64_t align_offs = use_d1
+                    ? (g.decode_stripe_data_offset + rec_idx * g.decode_stripe_record_stride)
+                    : (g.epack_data_offset + rec_idx * g.epack_record_stride);
+            const uint32_t read_len = use_d1 ? g.decode_stripe_read_len : g.epack_read_len;
+            const uint16_t fidx = use_d1 ? 0 : g.epack_file_idx;
+            llama_nvme_uring & ring = use_d1 ? decode_stripe_ring : nvme_ring;
             uint8_t * dst = g.ram_base_aligned + (size_t) rs * g.epack_slot_stride;
             if (nvme_meta_free.empty()) {
                 const size_t old_n = nvme_meta_pool.size();
@@ -684,17 +728,25 @@ struct llama_moe_cache::impl {
             m.group_idx  = ig;
             m.ram_slot   = rs;
             m.part_idx   = 0;
-            m.file_idx   = g.epack_file_idx;
+            m.file_idx   = fidx;
+            m.drive      = use_d1 ? 1 : 0;
             m.head_pad   = 0;
             m.align_offs = align_offs;
-            m.align_len  = g.epack_read_len;
-            m.valid_len  = g.epack_read_len;
-            if (!nvme_ring.enqueue_read(g.epack_file_idx, align_offs, dst, g.epack_read_len, (uint64_t) mid)) {
+            m.align_len  = read_len;
+            m.valid_len  = read_len;
+            if (!ring.enqueue_read(fidx, align_offs, dst, read_len, (uint64_t) mid)) {
                 m.active = false;
                 nvme_meta_free.push_back(mid);
-                GGML_ABORT("jt_nvme: epack io_uring enqueue_read failed L%d E%d", l.owner, e);
+                GGML_ABORT("jt_nvme: epack io_uring enqueue_read failed L%d E%d drive=%d", l.owner, e, (int) use_d1);
             }
-            nvme_t3_ssd_bytes += g.epack_read_len;
+            if (use_d1) {
+                ++nvme_dec_d1_fills;
+                nvme_dec_d1_bytes += read_len;
+            } else {
+                ++nvme_dec_d0_fills;
+                nvme_dec_d0_bytes += read_len;
+            }
+            nvme_t3_ssd_bytes += read_len;
             return true;
         }
         g.ram_slot_inflight[(size_t) rs] = (uint8_t) n_parts;
@@ -725,6 +777,7 @@ struct llama_moe_cache::impl {
             m.ram_slot   = rs;
             m.part_idx   = (uint16_t) ip;
             m.file_idx   = loc.file_idx;
+            m.drive      = 0;
             m.head_pad   = head_pad;
             m.align_offs = align_offs;
             m.align_len  = align_len;
@@ -742,10 +795,7 @@ struct llama_moe_cache::impl {
 
     size_t nvme_reap_completions(bool wait_one, ggml_backend * backend, bool use_copy_stream,
             int32_t active_ig, size_t & out_uploaded_experts, size_t & out_uploaded_bytes) {
-        nvme_cqe_buf.clear();
-        const size_t n = nvme_ring.reap(nvme_cqe_buf, wait_one);
-        for (size_t i = 0; i < n; ++i) {
-            const auto & cqe = nvme_cqe_buf[i];
+        auto process_cqe = [&](const llama_nvme_uring::completion & cqe, llama_nvme_uring & src_ring) {
             const uint16_t mid = (uint16_t) cqe.user_data;
             GGML_ASSERT(mid < nvme_meta_pool.size() && nvme_meta_pool[mid].active);
             nvme_req_meta m = nvme_meta_pool[mid];
@@ -757,10 +807,10 @@ struct llama_moe_cache::impl {
                 uint8_t * dst = mg.epack_enabled
                         ? (mg.ram_base_aligned + (size_t) m.ram_slot * mg.epack_slot_stride)
                         : nvme_ram_slot_ptr(mg, m.ram_slot, m.part_idx);
-                if (!nvme_ring.pread_exact(m.file_idx, m.align_offs, dst, m.align_len,
+                if (!src_ring.pread_exact(m.file_idx, m.align_offs, dst, m.align_len,
                         (size_t) m.head_pad + (size_t) m.valid_len)) {
-                    GGML_ABORT("jt_nvme: read failure (cqe=%d) at file=%u offs=%llu len=%u",
-                            cqe.res, (unsigned) m.file_idx, (unsigned long long) m.align_offs, m.align_len);
+                    GGML_ABORT("jt_nvme: read failure (cqe=%d drive=%u) at file=%u offs=%llu len=%u",
+                            cqe.res, (unsigned) m.drive, (unsigned) m.file_idx, (unsigned long long) m.align_offs, m.align_len);
                 }
             }
             GGML_ASSERT(mg.ram_slot_inflight[(size_t) m.ram_slot] > 0);
@@ -790,8 +840,49 @@ struct llama_moe_cache::impl {
                 }
                 ++out_uploaded_experts;
             }
+        };
+
+        size_t total_n = 0;
+        if (nvme_ring.inflight() > 0) {
+            nvme_cqe_buf.clear();
+            const size_t n0 = nvme_ring.reap(nvme_cqe_buf, false);
+            for (size_t i = 0; i < n0; ++i) process_cqe(nvme_cqe_buf[i], nvme_ring);
+            total_n += n0;
         }
-        return n;
+        if (decode_stripe_enabled && decode_stripe_ring.inflight() > 0) {
+            decode_stripe_cqe_buf.clear();
+            const size_t n1 = decode_stripe_ring.reap(decode_stripe_cqe_buf, false);
+            for (size_t i = 0; i < n1; ++i) process_cqe(decode_stripe_cqe_buf[i], decode_stripe_ring);
+            total_n += n1;
+        }
+        if (total_n > 0 || !wait_one) {
+            return total_n;
+        }
+        const bool d0_inf = nvme_ring.inflight() > 0;
+        const bool d1_inf = decode_stripe_enabled && decode_stripe_ring.inflight() > 0;
+        if (d0_inf && d1_inf) {
+            nvme_ring.submit(0);
+            decode_stripe_ring.submit(0);
+            llama_nvme_uring::wait_any_ready(nvme_ring, decode_stripe_ring, 2);
+            nvme_cqe_buf.clear();
+            const size_t n0 = nvme_ring.reap(nvme_cqe_buf, false);
+            for (size_t i = 0; i < n0; ++i) process_cqe(nvme_cqe_buf[i], nvme_ring);
+            decode_stripe_cqe_buf.clear();
+            const size_t n1 = decode_stripe_ring.reap(decode_stripe_cqe_buf, false);
+            for (size_t i = 0; i < n1; ++i) process_cqe(decode_stripe_cqe_buf[i], decode_stripe_ring);
+            total_n += n0 + n1;
+        } else if (d0_inf) {
+            nvme_cqe_buf.clear();
+            const size_t n0 = nvme_ring.reap(nvme_cqe_buf, true);
+            for (size_t i = 0; i < n0; ++i) process_cqe(nvme_cqe_buf[i], nvme_ring);
+            total_n += n0;
+        } else if (d1_inf) {
+            decode_stripe_cqe_buf.clear();
+            const size_t n1 = decode_stripe_ring.reap(decode_stripe_cqe_buf, true);
+            for (size_t i = 0; i < n1; ++i) process_cqe(decode_stripe_cqe_buf[i], decode_stripe_ring);
+            total_n += n1;
+        }
+        return total_n;
     }
 
     // sequential O_DIRECT preload for statically pinned RAM layers at startup
@@ -1018,6 +1109,9 @@ struct llama_moe_cache::impl {
         }
         if (const char * env_sqd = std::getenv("JT_NVME_STRIPE_QD")) {
             stripe_qd = std::clamp<int32_t>(std::atoi(env_sqd), 2, 32);
+        }
+        if (const char * env_dsm = std::getenv("JT_NVME_DECODE_STRIPE_MOD")) {
+            decode_stripe_mod = std::clamp<int32_t>(std::atoi(env_dsm), 0, 64);
         }
         if (const char * env_rb = std::getenv("JT_CACHE_ROUTER_BIAS")) {
             cache_router_bias = std::strtof(env_rb, nullptr);
@@ -1588,6 +1682,36 @@ struct llama_moe_cache::impl {
                         }
                     }
                 }
+                epack_header dec_ep_hdr = {};
+                bool have_dec_epack = false;
+                std::string dec_ep_path;
+                if (have_epack) {
+                    if (const char * env_dse = std::getenv("JT_NVME_DECODE_STRIPE_EPACK"); env_dse && *env_dse) {
+                        if (FILE * dfp = std::fopen(env_dse, "rb")) {
+                            if (std::fread(&dec_ep_hdr, sizeof(dec_ep_hdr), 1, dfp) == 1 &&
+                                    std::memcmp(dec_ep_hdr.magic, "JTEPK001", 8) == 0 &&
+                                    dec_ep_hdr.version == 1 && dec_ep_hdr.n_parts > 0 && dec_ep_hdr.n_parts <= 4 &&
+                                    (dec_ep_hdr.data_offset & 4095u) == 0 && (dec_ep_hdr.record_stride & 4095u) == 0 &&
+                                    (dec_ep_hdr.read_len & 4095u) == 0 && dec_ep_hdr.read_len <= dec_ep_hdr.record_stride) {
+                                if (decode_stripe_ring.init({ std::string(env_dse) }, 256, true)) {
+                                    if (nvme_uring_fixed) {
+                                        decode_stripe_was_fixed_fd = decode_stripe_ring.register_files();
+                                    }
+                                    decode_stripe_cqe_buf.reserve(128);
+                                    have_dec_epack = true;
+                                    dec_ep_path = env_dse;
+                                } else {
+                                    LLAMA_LOG_WARN("jt_nvme_decode_stripe: failed to init secondary io_uring for %s (continuing single-drive)\n", env_dse);
+                                }
+                            } else {
+                                LLAMA_LOG_WARN("jt_nvme_decode_stripe: invalid JTEPK001 header in %s (ignoring)\n", env_dse);
+                            }
+                            std::fclose(dfp);
+                        } else {
+                            LLAMA_LOG_WARN("jt_nvme_decode_stripe: cannot open JT_NVME_DECODE_STRIPE_EPACK=%s (continuing single-drive)\n", env_dse);
+                        }
+                    }
+                }
                 nvme_enabled = true;
                 nvme_was_uring = nvme_ring.is_uring();
                 nvme_was_direct = nvme_ring.is_direct();
@@ -1652,6 +1776,27 @@ struct llama_moe_cache::impl {
                         }
                         per_slot_bytes = g.epack_slot_stride;
                         nvme_was_epack = true;
+                        if (have_dec_epack &&
+                                dec_ep_hdr.n_layers == ep_hdr.n_layers &&
+                                dec_ep_hdr.n_expert == ep_hdr.n_expert &&
+                                dec_ep_hdr.n_parts == ep_hdr.n_parts &&
+                                dec_ep_hdr.read_len <= g.epack_slot_stride) {
+                            bool layout_match = true;
+                            for (size_t ip = 0; ip < n_parts; ++ip) {
+                                if (dec_ep_hdr.part_sizes[ip] != ep_hdr.part_sizes[ip] ||
+                                        dec_ep_hdr.part_offs[ip] != ep_hdr.part_offs[ip]) {
+                                    layout_match = false;
+                                    break;
+                                }
+                            }
+                            if (layout_match) {
+                                g.decode_stripe_enabled       = true;
+                                g.decode_stripe_data_offset   = dec_ep_hdr.data_offset;
+                                g.decode_stripe_record_stride = dec_ep_hdr.record_stride;
+                                g.decode_stripe_read_len      = (uint32_t) dec_ep_hdr.read_len;
+                                decode_stripe_enabled         = true;
+                            }
+                        }
                     } else {
                         for (size_t ip = 0; ip < n_parts; ++ip) {
                             // extra 4k headroom for O_DIRECT head_pad alignment
@@ -1745,6 +1890,15 @@ struct llama_moe_cache::impl {
                     if (g.n_ram_pin_slots > 0) {
                         nvme_preload_pinned_layers(g);
                     }
+                }
+                if (decode_stripe_enabled) {
+                    LLAMA_LOG_INFO("jt_nvme_decode_stripe: enabled file=%s mode=%s mod=%d uring=%d direct=%d fixed_fd=%d\n",
+                            dec_ep_path.c_str(), decode_stripe_mod > 0 ? "mod" : "weighted", decode_stripe_mod,
+                            (int) decode_stripe_ring.is_uring(), (int) decode_stripe_ring.is_direct(),
+                            (int) decode_stripe_was_fixed_fd);
+                } else if (have_dec_epack) {
+                    decode_stripe_ring.shutdown();
+                    LLAMA_LOG_WARN("jt_nvme_decode_stripe: layout mismatch for %s (continuing single-drive)\n", dec_ep_path.c_str());
                 }
             }
         }
@@ -1853,6 +2007,9 @@ struct llama_moe_cache::impl {
             bg_stream_thread.join();
         }
         // drain in-flight NVMe DMAs before freeing pinned RAM!
+        if (decode_stripe_enabled) {
+            decode_stripe_ring.shutdown();
+        }
         if (stripe_enabled) {
             stripe_ring.shutdown();
         }
@@ -2198,10 +2355,11 @@ struct llama_moe_cache::impl {
         if (t0 >= t1) {
             return 0;
         }
-        if (nvme_ring.inflight() > 0) {
+        if (nvme_decode_inflight() > 0) {
             size_t du = 0, db = 0;
             nvme_reap_completions(false, nullptr, false, -1, du, db);
         }
+        const size_t max_pf_inflight = decode_stripe_enabled ? 72u : 48u;
         size_t queued = 0;
         for (int32_t t = t0; t < t1; ++t) {
             for (const auto & rec : lazy_exact_pass1_misses[(size_t) t]) {
@@ -2210,7 +2368,7 @@ struct llama_moe_cache::impl {
                 if (lazy_exact_prefetch_mode == 1 && first_cached_layer >= 0 && rec.layer != first_cached_layer) {
                     continue;
                 }
-                if (nvme_ring.inflight() >= 48) {
+                if (nvme_decode_inflight() >= max_pf_inflight) {
                     break;
                 }
                 if (rec.layer < 0 || (size_t) rec.layer >= layers.size()) continue;
@@ -2244,16 +2402,16 @@ struct llama_moe_cache::impl {
                     ++queued;
                     ++nvme_pf_launched;
                     if (queued == 24) {
-                        nvme_ring.submit(0);
+                        nvme_decode_submit();
                     }
                 }
             }
-            if (nvme_ring.inflight() >= 48) {
+            if (nvme_decode_inflight() >= max_pf_inflight) {
                 break;
             }
         }
         if (queued > 0) {
-            nvme_ring.submit(0);
+            nvme_decode_submit();
         }
         return queued;
     }
@@ -2780,7 +2938,7 @@ struct llama_moe_cache::impl {
         }();
         const bool eff_nvme_nonblocking = nvme_nonblocking && !lazy_exact_replay;
         // reap finished bg NVMe reads first so non-blocking path sees freshly landed RAM experts right away
-        if (g.nvme_backed && eff_nvme_nonblocking && nvme_ring.inflight() > 0) {
+        if (g.nvme_backed && eff_nvme_nonblocking && nvme_decode_inflight() > 0) {
             size_t dummy_u = 0, dummy_b = 0;
             nvme_reap_completions(false, nullptr, false, -1, dummy_u, dummy_b);
         }
@@ -3110,7 +3268,7 @@ struct llama_moe_cache::impl {
             ++nvme_layer_gen;
             // reap completed bg NVMe reads before checking Tier-2 RAM
             size_t dummy_u = 0, dummy_b = 0;
-            if (nvme_ring.inflight() > 0) {
+            if (nvme_decode_inflight() > 0) {
                 nvme_reap_completions(false, nullptr, false, -1, dummy_u, dummy_b);
             }
             const int32_t active_ig = l.group;
@@ -3164,7 +3322,7 @@ struct llama_moe_cache::impl {
                         is_ram_protected, was_hit, ram_ev);
                 if (rs < 0) {
                     // everything temporarily in-flight; drain completions with active_ig so pending_vram slots upload cleanly
-                    while (nvme_ring.inflight() > 0) {
+                    while (nvme_decode_inflight() > 0) {
                         nvme_reap_completions(true, backend, use_copy_stream, active_ig, uploaded_exps, bytes);
                         rs = g.ram_cache.admit_slot_protected(l.owner, e, n_tokens, false, false,
                                 is_ram_protected, was_hit, ram_ev);
@@ -3218,25 +3376,27 @@ struct llama_moe_cache::impl {
                 const int64_t t_nvme0 = ggml_time_us();
                 const size_t n_cold = cold_list.size();
                 size_t cold_idx = 0;
-                // keep QD <= 24 on normal decode/prefill; allow higher headroom during lazy-exact replay
-                // so urgent layer misses enqueue immediately alongside cross-layer pre-warm reads
-                const size_t max_inflight_sqes = lazy_exact_replay ? 64 : 24;
+                // keep QD bounded on normal decode/prefill; allow higher headroom during lazy-exact replay
+                // and dual-drive striping so urgent layer misses enqueue alongside cross-layer pre-warm reads
+                const size_t max_inflight_sqes = lazy_exact_replay
+                        ? (decode_stripe_enabled ? 96 : 64)
+                        : (decode_stripe_enabled ? 36 : 24);
                 if (nvme_debug) {
                     std::fprintf(stderr, "[nvme_dbg] L%d T=%lld fills=%zu cold=%zu rem=%zu upl=%zu infl=%zu\n",
-                            il, (long long) T, fills.size(), n_cold, remaining_nvme, uploaded_exps, nvme_ring.inflight());
+                            il, (long long) T, fills.size(), n_cold, remaining_nvme, uploaded_exps, nvme_decode_inflight());
                 }
                 while (uploaded_exps < remaining_nvme) {
                     bool queued_any = false;
-                    while (cold_idx < n_cold && (nvme_ring.inflight() < max_inflight_sqes || (!queued_any && nvme_ring.inflight() == 0))) {
+                    while (cold_idx < n_cold && (nvme_decode_inflight() < max_inflight_sqes || (!queued_any && nvme_decode_inflight() == 0))) {
                         const auto & cf = cold_list[cold_idx++];
                         nvme_enqueue_expert(active_ig, g, l, cf.expert, cf.ram_slot, false);
                         queued_any = true;
-                        if (nvme_ring.inflight() >= max_inflight_sqes) break;
+                        if (nvme_decode_inflight() >= max_inflight_sqes) break;
                     }
                     if (queued_any) {
-                        nvme_ring.submit(0);
+                        nvme_decode_submit();
                     }
-                    if (nvme_ring.inflight() == 0 && uploaded_exps < remaining_nvme) {
+                    if (nvme_decode_inflight() == 0 && uploaded_exps < remaining_nvme) {
                         GGML_ABORT("jt_nvme: deadlock guard L%d upl=%zu rem=%zu cold=%zu/%zu",
                                 il, uploaded_exps, remaining_nvme, cold_idx, n_cold);
                     }
@@ -3258,10 +3418,11 @@ struct llama_moe_cache::impl {
                 g.ram_cache.clock[(size_t) l.owner] += n_tokens;
             }
             // fire-and-forget bg warming into Tier-2 RAM for gated base misses (no GPU wait)
-            if (!lazy_exact_replay && !bg_warm_cands.empty() && nvme_bg_warm_budget > 0 && nvme_ring.inflight() < 48) {
+            const size_t max_bg_inflight = decode_stripe_enabled ? 72 : 48;
+            if (!lazy_exact_replay && !bg_warm_cands.empty() && nvme_bg_warm_budget > 0 && nvme_decode_inflight() < max_bg_inflight) {
                 int32_t launched_bg = 0;
                 for (int32_t be : bg_warm_cands) {
-                    if (launched_bg >= nvme_bg_warm_budget || nvme_ring.inflight() >= 48) break;
+                    if (launched_bg >= nvme_bg_warm_budget || nvme_decode_inflight() >= max_bg_inflight) break;
                     if (g.ram_cache.slot_map[(size_t) l.owner][be] >= 0) continue;
                     bool was_hit = false;
                     size_t ev = 0;
@@ -3277,7 +3438,7 @@ struct llama_moe_cache::impl {
                     ++nvme_pf_launched;
                 }
                 if (launched_bg > 0) {
-                    nvme_ring.submit(0);
+                    nvme_decode_submit();
                 }
             }
         } else {
@@ -3559,7 +3720,7 @@ struct llama_moe_cache::impl {
                 if (lazy_exact_replay && !scoped_exact_replay && nvme_prefetch_max < 0) {
                     p_nvme = std::max(p_nvme, lazy_exact_replay_rd);
                 }
-                if (p_nvme > 0 && !la_cand_ssd.empty() && nvme_ring.inflight() < 64) {
+                if (p_nvme > 0 && !la_cand_ssd.empty() && nvme_decode_inflight() < (decode_stripe_enabled ? 96u : 64u)) {
                     auto is_ram_pf_protected = [&](int32_t s, int32_t key) {
                         if (ng_mut.ram_slot_inflight[(size_t) s] > 0) return true;
                         if (ng_mut.ram_slot_h2d_gen[(size_t) s] == nvme_layer_gen) return true;
@@ -3592,7 +3753,7 @@ struct llama_moe_cache::impl {
                         ++nvme_pf_launched;
                     }
                     if (launched_nvme > 0) {
-                        nvme_ring.submit(0);
+                        nvme_decode_submit();
                     }
                 }
             } else {
@@ -4555,10 +4716,10 @@ struct llama_moe_cache::impl {
                 finalize_stream_pass(backend);
             }
             if (g.nvme_backed) {
-                if (nvme_ring.inflight() > 0) {
+                if (nvme_decode_inflight() > 0) {
                     size_t du = 0, db = 0;
-                    nvme_ring.submit(0);
-                    while (nvme_ring.inflight() > 0) {
+                    nvme_decode_submit();
+                    while (nvme_decode_inflight() > 0) {
                         nvme_reap_completions(true, nullptr, false, -1, du, db);
                     }
                 }
@@ -4958,6 +5119,14 @@ struct llama_moe_cache::impl {
                     nvme_wait_us_total / 1e6, nvme_expert_read_us,
                     nvme_pin_layers_count, nvme_pin_bytes / 1073741824.0, nvme_t2_pin_hits,
                     nvme_preload_us / 1e6);
+            if (decode_stripe_enabled) {
+                const size_t tot_dec_fills = nvme_dec_d0_fills + nvme_dec_d1_fills;
+                LLAMA_LOG_INFO("llama_moe_cache: jt_nvme_decode_stripe_stats mode=%s mod=%d d0_fills=%zu d1_fills=%zu d0_gib=%.3f d1_gib=%.3f d1_share=%.1f%%\n",
+                        decode_stripe_mod > 0 ? "mod" : "weighted", decode_stripe_mod,
+                        nvme_dec_d0_fills, nvme_dec_d1_fills,
+                        nvme_dec_d0_bytes / 1073741824.0, nvme_dec_d1_bytes / 1073741824.0,
+                        tot_dec_fills ? 100.0 * nvme_dec_d1_fills / tot_dec_fills : 0.0);
+            }
         }
         if (pp_calls > 0) {
             const double ssd_gib = pp_ssd_bytes / 1073741824.0;
