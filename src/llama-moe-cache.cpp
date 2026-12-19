@@ -334,6 +334,7 @@ struct llama_moe_cache::impl {
         std::vector<llama_model::nvme_expert_loc> nvme_locs;
         ggml_tensor * la_scores = nullptr;
         int32_t la_n_expert = 0;
+        ggml_tensor * router_weights = nullptr;
         ggml_tensor * router_bias = nullptr; // optional [n_expert] f32 gpu bias
         bool zero_skip_safe = false;
         uint64_t periodic_generation = 0;
@@ -378,6 +379,23 @@ struct llama_moe_cache::impl {
     int32_t first_cached_layer = -1;
     int32_t last_cached_layer  = -1;
     bool    spec_verify_active = false;
+    bool    lazy_exact_replay = false;
+    int32_t lazy_exact_tok_begin = 0;
+    int32_t lazy_exact_tok_end = INT32_MAX;
+    bool    lazy_exact_stats_enabled = false;
+    bool    lazy_exact_need_rw = false;
+    int32_t lazy_exact_prefetch_mode = 1; // 0=off, 1=first cached layer (exact input), 2=full pass1 burst
+    int32_t lazy_exact_replay_rd = 1;
+    int32_t lazy_exact_replay_rd_default = 1;
+    int32_t lazy_exact_max_rd = 1;
+    size_t  lazy_exact_replay_layers = 0;
+    llama_lazy_exact_drop_stats last_drop_stats = {};
+    struct lazy_exact_miss_rec {
+        int32_t layer;
+        int32_t expert;
+    };
+    std::vector<lazy_exact_miss_rec> lazy_exact_pass1_misses[16];
+    std::vector<float> rw_buf;
     size_t  spec_gated_misses = 0;
     size_t  spec_kept_misses  = 0;
     size_t  spec_verify_calls = 0;
@@ -470,6 +488,7 @@ struct llama_moe_cache::impl {
     std::vector<int32_t>       la_cand_ssd;
     std::vector<int32_t>       la_cand_rank;
     std::vector<float>         la_cand_margin;
+    std::vector<uint8_t>       la_cand_ssd_ok;
     uint64_t nvme_layer_gen = 1;
     double   nvme_expert_read_us = 650.0;
     size_t   nvme_t2_ram_hits = 0;
@@ -1009,6 +1028,28 @@ struct llama_moe_cache::impl {
         }
         if (const char * env_auto = std::getenv("JT_AUTO")) {
             jt_auto = std::atoi(env_auto) != 0;
+        }
+        {
+            const char * e_le = std::getenv("JT_LAZY_EXACT");
+            const char * e_tr = std::getenv("JT_LAZY_EXACT_TRACE");
+            const char * e_fr = std::getenv("JT_LAZY_EXACT_FORCE_REPLAY");
+            const char * e_fs = std::getenv("JT_LAZY_EXACT_FORCE_SURGICAL");
+            lazy_exact_stats_enabled = (e_le && *e_le && std::atoi(e_le) != 0) ||
+                    (e_tr && *e_tr) ||
+                    (e_fr && *e_fr && std::atoi(e_fr) != 0) ||
+                    (e_fs && *e_fs && std::atoi(e_fs) != 0);
+            const char * e_dm = std::getenv("JT_LAZY_EXACT_DROP_METRIC");
+            lazy_exact_need_rw = lazy_exact_stats_enabled && (
+                    (e_tr && *e_tr) ||
+                    (e_dm && (std::strcmp(e_dm, "mass") == 0 || std::strcmp(e_dm, "auto") == 0)));
+            if (const char * e_rd = std::getenv("JT_LAZY_EXACT_REPLAY_RD"); e_rd && *e_rd) {
+                lazy_exact_replay_rd = std::clamp<int32_t>(std::atoi(e_rd), 1, std::max<int32_t>(1, n_expert_used));
+            }
+            lazy_exact_replay_rd_default = lazy_exact_replay_rd;
+            lazy_exact_max_rd = std::max<int32_t>(1, n_expert_used);
+            if (const char * e_pf = std::getenv("JT_LAZY_EXACT_PREFETCH"); e_pf && *e_pf) {
+                lazy_exact_prefetch_mode = std::clamp(std::atoi(e_pf), 0, 2);
+            }
         }
         if (const char * env_ad = std::getenv("JT_AUTO_DEBUG")) {
             auto_debug = std::atoi(env_ad) != 0;
@@ -1789,9 +1830,9 @@ struct llama_moe_cache::impl {
                             --max_pin_owners;
                         }
                         if (max_pin_owners < pin_owners.size()) {
-                            LLAMA_LOG_WARN("jt_nvme: RAM budget (%d slots) fits %zu/%zu requested pinned layers while preserving %d dynamic slots; truncating\n",
+                            LLAMA_LOG_WARN("jt_nvme: RAM budget (%d slots) fits %zu/%zu requested pinned layers while preserving %d dynamic slots; keeping deepest layers\n",
                                     total_ram_slots, max_pin_owners, pin_owners.size(), min_ram_slots);
-                            pin_owners.resize(max_pin_owners);
+                            pin_owners.erase(pin_owners.begin(), pin_owners.begin() + (ptrdiff_t) (pin_owners.size() - max_pin_owners));
                         }
                     }
                     g.n_ram_pin_slots = (int32_t) pin_owners.size() * ne_g;
@@ -2268,6 +2309,12 @@ struct llama_moe_cache::impl {
         prev_copy_exit_us = 0;
         prev_copy_T = 0;
         prev_copy_ondemand = 0;
+        if (!lazy_exact_replay) {
+            last_drop_stats = {};
+            if (lazy_exact_stats_enabled) {
+                for (auto & v : lazy_exact_pass1_misses) v.clear();
+            }
+        }
         prev_copy_prefetched = 0;
         prev_prev_prefetched = 0;
 #ifdef GGML_USE_CUDA
@@ -2282,6 +2329,103 @@ struct llama_moe_cache::impl {
 
     void set_spec_verify(bool active) {
         spec_verify_active = active;
+    }
+
+    void set_lazy_exact_replay(bool active, int32_t tok_begin, int32_t tok_end) {
+        lazy_exact_replay = active;
+        lazy_exact_tok_begin = active ? std::max<int32_t>(0, tok_begin) : 0;
+        lazy_exact_tok_end = active ? tok_end : INT32_MAX;
+        if (!active) {
+            lazy_exact_replay_rd = lazy_exact_replay_rd_default;
+        }
+    }
+
+    void set_lazy_exact_replay_rd(int32_t rd_override) {
+        lazy_exact_replay_rd = (rd_override > 0)
+                ? std::clamp<int32_t>(rd_override, 1, lazy_exact_max_rd)
+                : lazy_exact_replay_rd_default;
+    }
+
+    size_t prefetch_lazy_exact_experts(int32_t tok_begin, int32_t tok_end) {
+        if (lazy_exact_prefetch_mode <= 0 || !nvme_enabled || !nvme_ring.is_ready()) {
+            return 0;
+        }
+        const int32_t t0 = std::max<int32_t>(0, tok_begin);
+        const int32_t t1 = std::min<int32_t>(16, tok_end);
+        if (t0 >= t1) {
+            return 0;
+        }
+        if (nvme_decode_inflight() > 0) {
+            size_t du = 0, db = 0;
+            nvme_reap_completions(false, nullptr, false, -1, du, db);
+        }
+        const size_t max_pf_inflight = decode_stripe_enabled ? 72u : 48u;
+        size_t queued = 0;
+        for (int32_t t = t0; t < t1; ++t) {
+            for (const auto & rec : lazy_exact_pass1_misses[(size_t) t]) {
+                // Mode 1 only prefetches the first cached layer (whose input hidden state is exact
+                // when earlier layers are VRAM-pinned); downstream layers use in-graph lookahead.
+                if (lazy_exact_prefetch_mode == 1 && first_cached_layer >= 0 && rec.layer != first_cached_layer) {
+                    continue;
+                }
+                if (nvme_decode_inflight() >= max_pf_inflight) {
+                    break;
+                }
+                if (rec.layer < 0 || (size_t) rec.layer >= layers.size()) continue;
+                const layer & l = layers[(size_t) rec.layer];
+                if (l.group < 0 || (size_t) l.group >= groups.size()) continue;
+                group & g = groups[(size_t) l.group];
+                if (!g.nvme_backed || g.n_ram_slots <= 0) continue;
+                if (g.ram_pin_base[(size_t) l.owner] >= 0) continue;
+                const int32_t e = rec.expert;
+                if (e < 0 || e >= g.cache.n_expert) continue;
+                if (g.cache.slot_map[(size_t) l.owner][e] >= 0) continue;
+                if (g.ram_cache.slot_map[(size_t) l.owner][e] >= 0) continue;
+                const size_t max_burst = std::max<size_t>(16, (size_t) g.n_ram_slots / 3);
+                if (queued >= max_burst) {
+                    break;
+                }
+                auto is_prot = [&](int32_t s, int32_t /*key*/) {
+                    return g.ram_slot_inflight[(size_t) s] > 0 ||
+                           g.ram_slot_pending_vram[(size_t) s] >= 0;
+                };
+                bool was_hit = false;
+                size_t ev = 0;
+                const int32_t rs = g.ram_cache.admit_slot_protected(
+                        l.owner, e, 1, false, true, is_prot, was_hit, ev);
+                if (rs < 0 || was_hit) continue;
+                if (ev > 0 && g.ram_slot_is_pf[(size_t) rs]) {
+                    ++nvme_pf_wasted;
+                    g.ram_slot_is_pf[(size_t) rs] = 0;
+                }
+                if (nvme_enqueue_expert(l.group, g, l, e, rs, true)) {
+                    ++queued;
+                    ++nvme_pf_launched;
+                    if (queued == 24) {
+                        nvme_decode_submit();
+                    }
+                }
+            }
+            if (nvme_decode_inflight() >= max_pf_inflight) {
+                break;
+            }
+        }
+        if (queued > 0) {
+            nvme_decode_submit();
+        }
+        return queued;
+    }
+
+    void set_router_weights(int32_t il, ggml_tensor * weights) {
+        if (il >= 0 && (size_t) il < layers.size()) {
+            layers[(size_t) il].router_weights = weights;
+        }
+    }
+
+    bool get_last_drop_stats(llama_lazy_exact_drop_stats * out) const {
+        if (!out) return false;
+        *out = last_drop_stats;
+        return last_drop_stats.n_tokens > 0;
     }
 
     bool lookahead_enabled() const {
@@ -2333,7 +2477,9 @@ struct llama_moe_cache::impl {
             }
         }
         const int32_t p = (int32_t) std::ceil(t_comp / std::max(10.0, t_exp) - 0.05);
-        const int32_t p_cap = std::min<int32_t>(6, std::max<int32_t>(1, n_expert_used));
+        const int32_t p_cap = (T > 1)
+                ? std::min<int32_t>(10, std::max<int32_t>(6, n_expert_used))
+                : std::min<int32_t>(6, std::max<int32_t>(1, n_expert_used));
         return std::clamp<int32_t>(p, 1, p_cap);
     }
 
@@ -2358,6 +2504,7 @@ struct llama_moe_cache::impl {
         for (layer & l : layers) {
             l.la_scores = nullptr;
             l.la_n_expert = 0;
+            l.router_weights = nullptr;
         }
     }
 
@@ -2586,10 +2733,16 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(lookup && "MoE cache slot map must feed GET_ROWS");
         const ggml_tensor * selected = lookup->src[1];
         bool graph_has_fused_moe = false;
+        ggml_tensor * cur_rw = lazy_exact_need_rw ? l.router_weights : nullptr;
+        bool rw_in_graph = false;
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             const ggml_tensor * node = ggml_graph_node(graph, i);
             if (node == selected || node == selected->view_src) {
                 GGML_ABORT("MoE experts for layer %d are selected in the same scheduler split as the cache lookup", il);
+            }
+            if (cur_rw && (node == cur_rw || (cur_rw->view_src && node == cur_rw->view_src) ||
+                    (cur_rw->src[0] && node == cur_rw->src[0]))) {
+                rw_in_graph = true;
             }
             if (node->op == GGML_OP_MOE_FUSED_UP_GATE) {
                 graph_has_fused_moe = true;
@@ -2617,6 +2770,15 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_get_async(backend, selected, ids.data(), 0, ggml_nbytes(selected));
         const int64_t K = n_expert_used > 0 ? (int64_t) n_expert_used : selected_per_token;
         const int64_t T = K > 0 ? (int64_t) (ids.size() / (size_t) K) : 1;
+        bool have_rw = false;
+        if (cur_rw && !rw_in_graph && !lazy_exact_replay && T >= 1 && T <= 16 &&
+                cur_rw->type == GGML_TYPE_F32 && ggml_is_contiguous(cur_rw) && cur_rw->data &&
+                (cur_rw->buffer || (cur_rw->view_src && cur_rw->view_src->buffer)) &&
+                (size_t) ggml_nelements(cur_rw) == ids.size()) {
+            rw_buf.resize(ids.size());
+            ggml_backend_tensor_get_async(backend, cur_rw, rw_buf.data(), 0, ggml_nbytes(cur_rw));
+            have_rw = true;
+        }
         // grab next-layer lookahead scores on this same GPU->CPU sync.
         // don't clear l.la_scores here — cgraph gets reused across decode steps (clear_lookahead() runs on rebuild).
         bool have_la = false;
@@ -2745,6 +2907,15 @@ struct llama_moe_cache::impl {
             const char * e = std::getenv("JT_SPEC_PROTECT_MIN_LAYER");
             return (e && *e) ? std::atoi(e) : 0;
         }();
+        static const int32_t spec_ram_mid_rank = []() {
+            const char * e = std::getenv("JT_SPEC_RAM_MID_RANK");
+            return (e && *e) ? std::max(0, std::atoi(e)) : 0;
+        }();
+        static const int32_t spec_ram_max_rank_cfg = []() {
+            if (const char * e = std::getenv("JT_SPEC_RAM_MAX_RANK"); e && *e) return std::max(0, std::atoi(e));
+            if (const char * e = std::getenv("JT_SPEC_KEEP_RAM_HITS"); e && *e) return std::atoi(e) != 0 ? 100 : 0;
+            return 3;
+        }();
         static const bool depth_rd_drop_ram = []() {
             const char * e = std::getenv("JT_DEPTH_RD_DROP_RAM");
             return e && *e && std::atoi(e) != 0;
@@ -2765,22 +2936,36 @@ struct llama_moe_cache::impl {
             const char * e = std::getenv("JT_RAM_PF_TAU");
             return (e && *e) ? std::strtof(e, nullptr) : -1.0f;
         }();
+        const bool eff_nvme_nonblocking = nvme_nonblocking && !lazy_exact_replay;
         // reap finished bg NVMe reads first so non-blocking path sees freshly landed RAM experts right away
-        if (g.nvme_backed && nvme_nonblocking && nvme_decode_inflight() > 0) {
+        if (g.nvme_backed && eff_nvme_nonblocking && nvme_decode_inflight() > 0) {
             size_t dummy_u = 0, dummy_b = 0;
             nvme_reap_completions(false, nullptr, false, -1, dummy_u, dummy_b);
         }
         const int32_t layer_depth_k = (il >= 0 && il < 256) ? depth_rd_table[(size_t) il] : -1;
-        const int32_t eff_nvme_rd_k = (layer_depth_k >= 0) ? layer_depth_k : nvme_rd_admit_max_rank;
+        int32_t eff_nvme_rd_k = (layer_depth_k >= 0) ? layer_depth_k : nvme_rd_admit_max_rank;
+        const bool scoped_exact_replay = lazy_exact_replay &&
+                (lazy_exact_tok_begin > 0 || lazy_exact_tok_end < T);
+        if (lazy_exact_replay) {
+            ++lazy_exact_replay_layers;
+            if (!scoped_exact_replay && eff_nvme_rd_k >= 0) {
+                eff_nvme_rd_k = std::max(eff_nvme_rd_k, lazy_exact_replay_rd);
+            }
+        }
         const bool is_edge_layer = (layer_depth_k < 0) && (cache_protect_edge_layers > 0 && first_cached_layer >= 0 &&
                 (il < first_cached_layer + cache_protect_edge_layers ||
                  il > last_cached_layer  - cache_protect_edge_layers));
-        const bool rd_rank_gate_active = ((cache_admit_max_rank > 0 && cache_admit_max_rank < K && !is_edge_layer) ||
+        const bool rd_rank_gate_active = !lazy_exact_replay &&
+                ((cache_admit_max_rank > 0 && cache_admit_max_rank < K && !is_edge_layer) ||
                 (depth_rd_drop_ram && layer_depth_k >= 0 && layer_depth_k < K)) &&
                 T >= 1 && (T <= 8 || (spec_verify_active && T <= 16));
-        const bool nvme_rd_gate_active = (g.nvme_backed && eff_nvme_rd_k >= 0 &&
-                eff_nvme_rd_k < K && !is_edge_layer && T >= 1 && (T <= 8 || (spec_verify_active && T <= 16)));
-        const bool spec_gate_active = (spec_verify_active && (eff_spec_max_misses >= 0 || eff_spec_admit_max_rank >= 0) &&
+        const bool nvme_rd_gate_active = (g.nvme_backed && (eff_nvme_rd_k >= 0 || scoped_exact_replay) &&
+                (scoped_exact_replay || eff_nvme_rd_k < K) && !is_edge_layer &&
+                T >= 1 && (T <= 8 || (spec_verify_active && T <= 16)));
+        const int32_t base_spec_max_misses = eff_spec_max_misses;
+        const int32_t base_spec_admit_max_rank = eff_spec_admit_max_rank;
+        const bool spec_gate_active = (!lazy_exact_replay || scoped_exact_replay) &&
+                (spec_verify_active && (eff_spec_max_misses >= 0 || eff_spec_admit_max_rank >= 0) &&
                 T > 1);
         if (spec_gate_active && il < spec_protect_min_layer) {
             eff_spec_max_misses = 0;
@@ -2810,44 +2995,59 @@ struct llama_moe_cache::impl {
 
             // pass 1: pin mandatory high-rank experts, VRAM hits, and pinned-RAM hits
             const int64_t t_base_end = spec_gate_active ? 1 : T;
-            for (int64_t t = 0; t < t_base_end; ++t) {
+            auto tok_is_base = [&](int64_t t) -> bool {
+                return t < t_base_end || (scoped_exact_replay &&
+                        t >= (int64_t) lazy_exact_tok_begin && t < (int64_t) lazy_exact_tok_end);
+            };
+            auto k_admit_for_tok = [&](int64_t t) -> int64_t {
+                if (!scoped_exact_replay) return K_admit;
+                const int64_t base_k = eff_nvme_rd_k >= 0 ? (int64_t) eff_nvme_rd_k : K;
+                if (t >= (int64_t) lazy_exact_tok_begin && t < (int64_t) lazy_exact_tok_end) {
+                    return std::max<int64_t>(base_k, (int64_t) lazy_exact_replay_rd);
+                }
+                return base_k;
+            };
+            for (int64_t t = 0; t < T; ++t) {
+                if (!tok_is_base(t)) continue;
+                const int64_t kt = k_admit_for_tok(t);
                 for (int64_t k = 0; k < K; ++k) {
                     const int32_t e = ids[(size_t) (t * K + k)];
                     if (e < 0 || e >= ne) continue;
-                    if (k < K_admit) {
+                    if (k < kt) {
                         state_e[(size_t) e] = 1;
                     } else if (slots[e] >= 0) {
                         state_e[(size_t) e] = 1;
                         ++rd_tail_hits_preserved;
                     } else if (nvme_rd_gate_active && !rd_rank_gate_active && (layer_ram_pinned || (ram_slots && ram_slots[e] >= 0 &&
-                            (!nvme_nonblocking || g.ram_slot_inflight[(size_t) ram_slots[e]] == 0)))) {
+                            (!eff_nvme_nonblocking || g.ram_slot_inflight[(size_t) ram_slots[e]] == 0)))) {
                         state_e[(size_t) e] = 1;
                         ++nvme_rd_ram_hits_preserved;
                     }
                 }
             }
             if (spec_gate_active) {
-                const int32_t spec_ram_max_rank = (g.nvme_backed && (layer_ram_pinned || ram_slots != nullptr)) ? ((il < spec_protect_min_layer) ? 0 : []() {
-                    if (const char * e = std::getenv("JT_SPEC_RAM_MAX_RANK"); e && *e) return std::atoi(e);
-                    if (const char * e = std::getenv("JT_SPEC_KEEP_RAM_HITS"); e && *e) return std::atoi(e) != 0 ? 100 : 0;
-                    return 3;
-                }()) : 0;
+                const int32_t spec_ram_max_rank = (g.nvme_backed && (layer_ram_pinned || ram_slots != nullptr))
+                        ? ((il < spec_protect_min_layer) ? spec_ram_mid_rank : spec_ram_max_rank_cfg)
+                        : 0;
                 for (int64_t t = 1; t < T; ++t) {
+                    if (tok_is_base(t)) continue;
                     for (int64_t k = 0; k < K; ++k) {
                         const int32_t e = ids[(size_t) (t * K + k)];
                         if (e < 0 || e >= ne) continue;
                         if (slots[e] >= 0) {
                             state_e[(size_t) e] = 1;
                         } else if (k < spec_ram_max_rank && (layer_ram_pinned || (ram_slots[e] >= 0 &&
-                                (!nvme_nonblocking || g.ram_slot_inflight[(size_t) ram_slots[e]] == 0)))) {
+                                (!eff_nvme_nonblocking || g.ram_slot_inflight[(size_t) ram_slots[e]] == 0)))) {
                             state_e[(size_t) e] = 1;
                             ++nvme_rd_ram_hits_preserved;
                         }
                     }
                 }
             }
-            for (int64_t t = 0; t < t_base_end; ++t) {
-                for (int64_t k = K_admit; k < K; ++k) {
+            for (int64_t t = 0; t < T; ++t) {
+                if (!tok_is_base(t)) continue;
+                const int64_t kt = k_admit_for_tok(t);
+                for (int64_t k = kt; k < K; ++k) {
                     const int32_t e = ids[(size_t) (t * K + k)];
                     if (e < 0 || e >= ne || state_e[(size_t) e] != 0) continue;
                     state_e[(size_t) e] = 2;
@@ -2860,6 +3060,7 @@ struct llama_moe_cache::impl {
             if (spec_gate_active) {
                 int32_t ord = 0;
                 for (int64_t t = 1; t < T; ++t) {
+                    if (tok_is_base(t)) continue;
                     for (int64_t k = 0; k < K; ++k) {
                         const int32_t e = ids[(size_t) (t * K + k)];
                         if (e < 0 || e >= ne || state_e[(size_t) e] == 1) continue;
@@ -2970,6 +3171,31 @@ struct llama_moe_cache::impl {
                         bool found = false;
                         for (const auto & gz : gated_zero) if (gz.first == e) { found = true; break; }
                         if (!found) try_assign_zero(e, false);
+                    }
+                }
+            }
+            if (lazy_exact_stats_enabled && !lazy_exact_replay && T >= 1 && T <= 16) {
+                last_drop_stats.n_tokens = (int32_t) T;
+                last_drop_stats.n_expert_used = (int32_t) K;
+                ++last_drop_stats.n_gated_layers;
+                if (have_rw) {
+                    last_drop_stats.has_mass = true;
+                }
+                for (int64_t t = 0; t < T; ++t) {
+                    for (int64_t k = 0; k < K; ++k) {
+                        const int32_t e = ids[(size_t) (t * K + k)];
+                        if (e >= 0 && e < ne && state_e[(size_t) e] == 2) {
+                            if (k == 0) ++last_drop_stats.drop_r0[(size_t) t];
+                            if (k <= 1) ++last_drop_stats.drop_r01[(size_t) t];
+                            ++last_drop_stats.drop_all[(size_t) t];
+                            if (have_rw) {
+                                last_drop_stats.drop_mass[(size_t) t] += rw_buf[(size_t) (t * K + k)];
+                            }
+                            if (g.nvme_backed && !layer_ram_pinned && k < lazy_exact_replay_rd &&
+                                    (!ram_slots || ram_slots[e] < 0)) {
+                                lazy_exact_pass1_misses[(size_t) t].push_back({ il, e });
+                            }
+                        }
                     }
                 }
             }
@@ -3150,8 +3376,11 @@ struct llama_moe_cache::impl {
                 const int64_t t_nvme0 = ggml_time_us();
                 const size_t n_cold = cold_list.size();
                 size_t cold_idx = 0;
-                // keep QD bounded so O_DIRECT saturates without overflowing the ring on batched reads
-                const size_t max_inflight_sqes = decode_stripe_enabled ? 36 : 24;
+                // keep QD bounded on normal decode/prefill; allow higher headroom during lazy-exact replay
+                // and dual-drive striping so urgent layer misses enqueue alongside cross-layer pre-warm reads
+                const size_t max_inflight_sqes = lazy_exact_replay
+                        ? (decode_stripe_enabled ? 96 : 64)
+                        : (decode_stripe_enabled ? 36 : 24);
                 if (nvme_debug) {
                     std::fprintf(stderr, "[nvme_dbg] L%d T=%lld fills=%zu cold=%zu rem=%zu upl=%zu infl=%zu\n",
                             il, (long long) T, fills.size(), n_cold, remaining_nvme, uploaded_exps, nvme_decode_inflight());
@@ -3190,7 +3419,7 @@ struct llama_moe_cache::impl {
             }
             // fire-and-forget bg warming into Tier-2 RAM for gated base misses (no GPU wait)
             const size_t max_bg_inflight = decode_stripe_enabled ? 72 : 48;
-            if (!bg_warm_cands.empty() && nvme_bg_warm_budget > 0 && nvme_decode_inflight() < max_bg_inflight) {
+            if (!lazy_exact_replay && !bg_warm_cands.empty() && nvme_bg_warm_budget > 0 && nvme_decode_inflight() < max_bg_inflight) {
                 int32_t launched_bg = 0;
                 for (int32_t be : bg_warm_cands) {
                     if (launched_bg >= nvme_bg_warm_budget || nvme_decode_inflight() >= max_bg_inflight) break;
@@ -3312,10 +3541,12 @@ struct llama_moe_cache::impl {
             la_cand.clear();
             la_cand_rank.clear();
             la_cand_margin.clear();
-            auto push_cand = [&](int32_t id, int32_t r, float margin) {
+            la_cand_ssd_ok.clear();
+            auto push_cand = [&](int32_t id, int32_t r, float margin, bool ssd_ok) {
                 la_cand.push_back(id);
                 la_cand_rank.push_back(r);
                 la_cand_margin.push_back(margin);
+                la_cand_ssd_ok.push_back(ssd_ok ? 1 : 0);
             };
             auto append_row_candidates = [&](int64_t row_t, int32_t max_r) {
                 if (row_t < 0 || row_t >= T_la || max_r <= 0) return;
@@ -3334,7 +3565,7 @@ struct llama_moe_cache::impl {
                     for (int32_t r = 0; r < lim; ++r) {
                         const float margin = (top_buf[r].score - sK) * inv_spread;
                         if (margin >= la_margin_tau) {
-                            push_cand(top_buf[r].id, r, margin);
+                            push_cand(top_buf[r].id, r, margin, true);
                         } else {
                             la_margin_skipped += (size_t) (lim - r);
                             break;
@@ -3342,7 +3573,7 @@ struct llama_moe_cache::impl {
                     }
                 } else {
                     for (int32_t r = 0; r < lim; ++r) {
-                        push_cand(top_buf[r].id, r, 1.0f);
+                        push_cand(top_buf[r].id, r, 1.0f, true);
                     }
                 }
             };
@@ -3350,11 +3581,24 @@ struct llama_moe_cache::impl {
             append_row_candidates(0, k_eff);
             if (T_la > 1) {
                 if (spec_verify_active) {
-                    // cm=0 drops draft misses anyway, don't waste PCIe prefetching them
-                    if (eff_spec_max_misses != 0) {
-                        const int32_t k_spec = (eff_spec_admit_max_rank > 0)
-                                ? std::min<int32_t>(k_eff, eff_spec_admit_max_rank)
-                                : k_eff;
+                    // compute next_il's draft admission limits separately so layer il<protect_min still prefetches il+1
+                    int32_t next_spec_max_misses = base_spec_max_misses;
+                    int32_t next_spec_admit_max_rank = base_spec_admit_max_rank;
+                    if ((!lazy_exact_replay || scoped_exact_replay) &&
+                        (next_spec_max_misses >= 0 || next_spec_admit_max_rank >= 0) &&
+                        next_il < spec_protect_min_layer) {
+                        next_spec_max_misses = 0;
+                        next_spec_admit_max_rank = 0;
+                    }
+                    const int32_t k_spec_ssd = (next_spec_max_misses != 0)
+                            ? ((next_spec_admit_max_rank > 0) ? std::min<int32_t>(k_eff, next_spec_admit_max_rank) : k_eff)
+                            : 0;
+                    const int32_t next_pin_chk = ng.nvme_backed ? ng.ram_pin_base[(size_t) nl.owner] : -1;
+                    const int32_t next_spec_ram_k = (ng.nvme_backed && (next_pin_chk >= 0 || ng.ram_cache.n_slots > 0))
+                            ? ((next_il < spec_protect_min_layer) ? spec_ram_mid_rank : spec_ram_max_rank_cfg)
+                            : 0;
+                    const int32_t k_spec_total = std::min<int32_t>(k_eff, std::max<int32_t>(k_spec_ssd, next_spec_ram_k));
+                    if (k_spec_total > 0) {
                         la_score_entry spec_rows[16][32];
                         int32_t spec_cnt[16] = { 0 };
                         const int64_t t_lim = std::min<int64_t>(T_la, 16);
@@ -3362,7 +3606,8 @@ struct llama_moe_cache::impl {
                             const float * row_scores = la_scores_buf.data() + (size_t) t * (size_t) la_ne;
                             spec_cnt[t] = extract_topk_scores(row_scores, la_ne, k_extract, spec_rows[t]);
                         }
-                        for (int32_t r = 0; r < k_spec; ++r) {
+                        for (int32_t r = 0; r < k_spec_total; ++r) {
+                            const bool r_ssd_ok = (r < k_spec_ssd);
                             for (int64_t t = 1; t < t_lim; ++t) {
                                 if (r >= spec_cnt[t]) continue;
                                 float margin = 1.0f;
@@ -3376,7 +3621,7 @@ struct llama_moe_cache::impl {
                                         continue;
                                     }
                                 }
-                                push_cand(spec_rows[t][r].id, r, margin);
+                                push_cand(spec_rows[t][r].id, r, margin, r_ssd_ok);
                             }
                         }
                     }
@@ -3397,8 +3642,15 @@ struct llama_moe_cache::impl {
                 const int32_t * next_ram_slots  = ng_mut.ram_cache.slot_map[(size_t) nl.owner];
                 const int32_t   next_pin_base   = ng_mut.ram_pin_base[(size_t) nl.owner];
                 const int32_t   next_depth_k    = (next_il >= 0 && next_il < 256) ? depth_rd_table[(size_t) next_il] : -1;
-                const int32_t   eff_nvme_rd_next = (next_depth_k >= 0) ? next_depth_k : nvme_rd_admit_max_rank;
+                int32_t         eff_nvme_rd_next = (next_depth_k >= 0) ? next_depth_k : nvme_rd_admit_max_rank;
+                if (lazy_exact_replay && !scoped_exact_replay && eff_nvme_rd_next >= 0) {
+                    eff_nvme_rd_next = std::max(eff_nvme_rd_next, lazy_exact_replay_rd);
+                }
                 const bool      nvme_rd_next    = (eff_nvme_rd_next >= 0 && eff_nvme_rd_next < K && (next_depth_k >= 0 || !is_edge_next));
+                // RAM->VRAM async copies don't hit SSD, but a 0.15 margin floor avoids evicting warm VRAM slots on low-confidence draft guesses
+                const float     eff_ram_tau     = (ram_pf_tau_override >= 0.0f)
+                        ? ram_pf_tau_override
+                        : std::max(0.15f, la_margin_tau);
                 la_cand_ram.clear();
                 la_cand_ssd.clear();
                 for (size_t ci = 0; ci < la_cand.size(); ++ci) {
@@ -3407,7 +3659,6 @@ struct llama_moe_cache::impl {
                     const float   cm = la_cand_margin[ci];
                     if (ce < 0 || ce >= ng_mut.cache.n_expert) continue;
                     if (next_vram_slots[ce] >= 0) continue; // already in VRAM
-                    const float eff_ram_tau = (ram_pf_tau_override >= 0.0f) ? ram_pf_tau_override : nvme_pf_margin_tau;
                     if (next_pin_base >= 0) {
                         if (cm >= eff_ram_tau) {
                             la_cand_ram.push_back(ce);
@@ -3420,6 +3671,7 @@ struct llama_moe_cache::impl {
                             la_cand_ram.push_back(ce);
                         }
                     } else {
+                        if (!la_cand_ssd_ok[ci]) continue;
                         if (nvme_rd_next && cr >= eff_nvme_rd_next) continue;
                         if (cm >= nvme_pf_margin_tau) {
                             la_cand_ssd.push_back(ce);
@@ -3461,10 +3713,13 @@ struct llama_moe_cache::impl {
                         st.logical_uploaded_bytes += pf_bytes;
                     }
                 }
-                const int32_t p_nvme = (nvme_prefetch_max >= 0)
+                int32_t p_nvme = (nvme_prefetch_max >= 0)
                         ? nvme_prefetch_max
                         : std::clamp<int32_t>((int32_t) std::ceil((ewma_t_compute_us[T] > 0.0 ? ewma_t_compute_us[T] : 300.0) /
                                 std::max(150.0, nvme_expert_read_us)), 1, 3);
+                if (lazy_exact_replay && !scoped_exact_replay && nvme_prefetch_max < 0) {
+                    p_nvme = std::max(p_nvme, lazy_exact_replay_rd);
+                }
                 if (p_nvme > 0 && !la_cand_ssd.empty() && nvme_decode_inflight() < (decode_stripe_enabled ? 96u : 64u)) {
                     auto is_ram_pf_protected = [&](int32_t s, int32_t key) {
                         if (ng_mut.ram_slot_inflight[(size_t) s] > 0) return true;
@@ -4966,6 +5221,11 @@ ggml_tensor * llama_moe_cache::get_slot_map(int32_t il, int64_t n_tokens, int64_
 llama_moe_cache::cpu_share_maps llama_moe_cache::get_cpu_share_maps(int32_t il, int64_t n_tokens, int64_t n_expert_used) const { return pimpl->get_cpu_share_maps(il, n_tokens, n_expert_used); }
 void llama_moe_cache::begin_compute(bool track_single_token_decode) { pimpl->begin_compute(track_single_token_decode); }
 void llama_moe_cache::set_spec_verify(bool active) { pimpl->set_spec_verify(active); }
+void llama_moe_cache::set_lazy_exact_replay(bool active, int32_t tok_begin, int32_t tok_end) { pimpl->set_lazy_exact_replay(active, tok_begin, tok_end); }
+void llama_moe_cache::set_lazy_exact_replay_rd(int32_t rd_override) { pimpl->set_lazy_exact_replay_rd(rd_override); }
+size_t llama_moe_cache::prefetch_lazy_exact_experts(int32_t tok_begin, int32_t tok_end) { return pimpl->prefetch_lazy_exact_experts(tok_begin, tok_end); }
+void llama_moe_cache::set_router_weights(int32_t il, ggml_tensor * weights) { pimpl->set_router_weights(il, weights); }
+bool llama_moe_cache::get_last_drop_stats(llama_lazy_exact_drop_stats * out) const { return pimpl->get_last_drop_stats(out); }
 bool llama_moe_cache::lookahead_enabled() const { return pimpl->lookahead_enabled(); }
 bool llama_moe_cache::lookahead_graph_active() const { return pimpl->lookahead_graph_active(); }
 bool llama_moe_cache::can_lookahead(int32_t il, int32_t next_il) const { return pimpl->can_lookahead(il, next_il); }

@@ -513,6 +513,16 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const dim3 token_grid(row_grid.x, (n_t + split_n_t - 1) / split_n_t, 1);
 
         if (src4) {
+            if (src4->extra) {
+                const uint32_t magic = *(const uint32_t *) src4->extra;
+                if (magic == GGML_PER_STEP_CONV0_MAGIC) {
+                    const auto * c0 = (const struct ggml_per_step_conv0_meta *) src4->extra;
+                    if (c0->conv0_gpu != nullptr && c0->conv_bytes > 0) {
+                        GGML_ASSERT(c0->conv_bytes == (size_t) (nc - 1) * (size_t) nr * sizeof(float));
+                        CUDA_CHECK(cudaMemcpyAsync(c0->conv0_gpu, src0->data, c0->conv_bytes, cudaMemcpyDeviceToDevice, ctx.stream()));
+                    }
+                }
+            }
             if (nc == 4) {
                 ssm_conv_single_seq_f32_nc4<split_n_t, true><<<token_grid, block_dims, 0, ctx.stream()>>>(
                         (const float *) src0->data,
