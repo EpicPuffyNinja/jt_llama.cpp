@@ -496,6 +496,9 @@ void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
         ids_dst  = ids_dst_local.get();
         expert_bounds = expert_bounds_local.get();
 
+        // zero ids_src1 so out-of-range tiled expert IDs leave valid indices for tail quantization
+        CUDA_CHECK(cudaMemsetAsync(ids_src1, 0, ne_get_rows * sizeof(int32_t), stream));
+
         const int si1  = ids_tensor->nb[1] / ggml_element_size(ids_tensor);
         const int sis1 = nb12 / nb11;
 

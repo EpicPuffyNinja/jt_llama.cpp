@@ -2698,7 +2698,10 @@ void ggml_cuda_op_mul_mat(
             }
             dev[id].src1_ddq = dev[id].src1_ddq_alloc.alloc(ctx.pool(id), src_1_ddq_size);
 
-            if (src1_on_device && (src1_is_contiguous || (src1->ne[1] == 1 && src1->ne[3] == 1 && src1->nb[0] == sizeof(float)))) {
+            const bool can_quantize_3d_nc = quantize_src1 == quantize_row_q8_1_cuda &&
+                    src1->ne[3] == 1 && src1->nb[0] == sizeof(float) &&
+                    src0->type != GGML_TYPE_IQ4_NT && src0->type != GGML_TYPE_IQ3_NT;
+            if (src1_on_device && (src1_is_contiguous || can_quantize_3d_nc)) {
                 if (src1_is_contiguous) {
                     quantize_src1(dev[id].src1_ddf, dev[id].src1_ddq, ne10, ne11, ne12*ne13, src1_padded_col_size, src0->type, stream);
                 } else {
@@ -2721,7 +2724,11 @@ void ggml_cuda_op_mul_mat(
     const int64_t src1_col_stride = ne11;
     // split-buffer src0 has data == NULL; per-device dispatch happens in the slow path below.
     const bool src0_is_split = src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft);
-    if (quantization_done && ne11 == 1 && ne12 > 1 && ne13 == 1 && ne02 == ne12 && ne02 == dst->ne[2] && !src0_is_split) {
+    // fused 3D MMVQ across all heads for multi-token speculative verification (avoids ne12 serialized launches)
+    if (quantization_done && op == ggml_cuda_op_mul_mat_vec_q &&
+            ne11 >= 1 && ne11 <= ggml_cuda_mmvq_max_batch_size(dev[ctx.device].cc) &&
+            ne12 > 1 && ne13 == 1 && ne02 == ne12 && ne02 == dst->ne[2] &&
+            !src0_is_split && ggml_is_contiguous(dst)) {
         int id = ctx.device;
         char  *  src0_dd_i =  dev[id].src0_dd;
         float * src1_ddf_i = dev[id].src1_ddf;
@@ -4393,6 +4400,8 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
         auto ids_dst  = ids_src1 + ne_get_rows;
         auto expert_bounds = ids_dst + ne_get_rows;
 
+        // zero ids_src1 so out-of-range tiled expert IDs leave valid indices for tail quantization
+        CUDA_CHECK(cudaMemsetAsync(ids_src1, 0, ne_get_rows * sizeof(int32_t), stream));
         compute_row_ids((const int32_t *)ids->data, ids_src1, ids_dst, expert_bounds,
                 ne02, ne12, n_ids, ne11, nb11, nb12, ids->nb[1], stream);
 
@@ -4428,8 +4437,11 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
             ggml_cuda_gemm_nvfp4_id(ctx, src0_1, src1, dst, ids_src1, ids_dst, expert_bounds,
                     input, true, src0_2, 0.0f, *((const float *)(dst->op_params + 1)));
         } else if (src0_2) {
-        ggml_cuda_pool_alloc<char> dst_up_contiguous(ctx.pool(), sizeof(float)*ggml_nelements(dst));
-        ggml_cuda_pool_alloc<char> dst_gate_contiguous(ctx.pool(), sizeof(float)*ggml_nelements(dst));
+        const size_t dst_bytes = sizeof(float)*ggml_nelements(dst);
+        ggml_cuda_pool_alloc<char> dst_up_contiguous(ctx.pool(), dst_bytes);
+        ggml_cuda_pool_alloc<char> dst_gate_contiguous(ctx.pool(), dst_bytes);
+        CUDA_CHECK(cudaMemsetAsync(dst_up_contiguous.get(), 0, dst_bytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(dst_gate_contiguous.get(), 0, dst_bytes, stream));
 
         dst_row.data = dst_up_contiguous.get();
         multiply(src0_1);
@@ -4467,8 +4479,10 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
         }
         } else {
 
-            ggml_cuda_pool_alloc<char> dst_up_gate_contiguous(ctx.pool(), 2*sizeof(float)*ggml_nelements(dst));
+            const size_t ug_bytes = 2*sizeof(float)*ggml_nelements(dst);
+            ggml_cuda_pool_alloc<char> dst_up_gate_contiguous(ctx.pool(), ug_bytes);
             ggml_cuda_pool_alloc<char> dst_gate_contiguous(ctx.pool(), sizeof(float)*ggml_nelements(dst));
+            CUDA_CHECK(cudaMemsetAsync(dst_up_gate_contiguous.get(), 0, ug_bytes, stream));
             dst_row.ne[0] *= 2;
             dst_row.nb[1] *= 2;
             dst_row.nb[2] *= 2;
@@ -4504,6 +4518,7 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
         if (next && !hada && next->op == GGML_OP_MUL_MAT_ID && ggml_is_quantized(next->src[0]->type) &&
             next->src[0]->type != GGML_TYPE_IQ4_NT && next->src[0]->type != GGML_TYPE_IQ3_NT && ggml_cuda_should_use_mmq(next->src[0]->type, cc, src1->ne[2])) {
             //ggml_cuda_mul_mat_q_id(ctx, next->src[0], dst, ids, next, (char *)ids_device.get(), nullptr);
+            CUDA_CHECK(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
             ggml_cuda_mul_mat_q_id(ctx, next->src[0], dst, ids, next, nullptr, nullptr);
             return i+1;
         }

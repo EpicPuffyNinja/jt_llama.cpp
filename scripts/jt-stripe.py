@@ -220,8 +220,10 @@ def main():
     ap.add_argument("gguf", help="GGUF file, first shard, or directory containing .gguf shards")
     ap.add_argument("-o", "--out", required=True, help="Output stripe file path on secondary drive")
     ap.add_argument("--layers", default="all", help="Layers to stage (e.g. '2-44' or 'all', default: all)")
-    ap.add_argument("--ratio", type=float, default=0.33, help="Fraction of tail slabs per layer to stage (default: 0.33)")
+    ap.add_argument("--ratio", type=float, default=0.33, help="Fraction of slabs per layer to stage (default: 0.33)")
     ap.add_argument("--slab-mib", type=int, default=1, help="Slab size in MiB; must match JT_PREFILL_SLAB_MIB (default: 1)")
+    ap.add_argument("--mode", choices=["tail", "spread"], default="tail",
+                    help="Slab selection mode: tail (default, contiguous tail per layer) or spread (even across expert tiles)")
     ap.add_argument("--dry-run", action="store_true", help="Inspect staged slab count and size without writing")
     ap.add_argument("--no-verify", action="store_true", help="Skip sampled SHA-256 readback check")
     args = ap.parse_args()
@@ -290,7 +292,14 @@ def main():
                 off = next_off
 
         k_stage = min(len(layer_slabs), max(1, int(round(len(layer_slabs) * args.ratio))))
-        staged.extend(layer_slabs[-k_stage:])
+        if args.mode == "spread":
+            n_sl = len(layer_slabs)
+            # Bresenham spread so every sub-layer expert tile receives ~ratio on drive 1
+            for si in range(n_sl):
+                if ((si + 1) * k_stage) // n_sl > (si * k_stage) // n_sl:
+                    staged.append(layer_slabs[si])
+        else:
+            staged.extend(layer_slabs[-k_stage:])
 
     entry_size = 32  # <IIQIIQ
     meta_end = 4096 + len(staged) * entry_size

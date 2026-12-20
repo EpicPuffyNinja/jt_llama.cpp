@@ -1275,6 +1275,9 @@ ggml_cgraph * llm_build_context::build_deepseek2() {
         return gf;
     }
 
+    ggml_tensor * inp_out_ids = (n_tokens > 1 && n_outputs < n_tokens && (!lctx.cparams.mtp || n_outputs > 0))
+            ? build_inp_out_ids() : nullptr;
+
     int n_active_layers = hparams.n_layer - hparams.nextn_predict_layers;
     for (int il = 0; il < n_active_layers; ++il) {
         struct ggml_tensor * inpSA = inpL;
@@ -1291,9 +1294,8 @@ ggml_cgraph * llm_build_context::build_deepseek2() {
                                                   use_f32_attn_precision, is_lite, pp_opt);
         }
 
-        if (il == n_active_layers - 1 && !lctx.cparams.mtp) {
+        if (il == n_active_layers - 1 && !lctx.cparams.mtp && !lctx.dflash.capture && inp_out_ids != nullptr && n_outputs > 0) {
             // skip computing output for unused tokens
-            struct ggml_tensor * inp_out_ids = build_inp_out_ids();
             n_tokens = n_outputs;
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
@@ -1345,20 +1347,37 @@ ggml_cgraph * llm_build_context::build_deepseek2() {
                     LLM_FFN_SILU, cb, il, gf, /*add_input=*/true, model.layers[il].ffn_up_gate_exps);
             cb(cur, "ffn_out", il);
         } else {
-            // MoE branch
-            ggml_tensor * moe_out =
-                llm_build_moe_ffn(ctx0, lctx, cur,
-                        model.layers[il].ffn_gate_inp,
-                        model.layers[il].ffn_up_exps,
-                        model.layers[il].ffn_gate_exps,
-                        model.layers[il].ffn_down_exps,
-                        model.layers[il].ffn_exp_probs_b,
-                        n_expert, n_expert_used,
-                        LLM_FFN_SILU, hparams.expert_weights_norm,
-                        true, hparams.expert_weights_scale,
-                        (enum llm_expert_gating_func_type) hparams.expert_gating_func,
-                        cb, il, gf, false, model.layers[il].ffn_up_gate_exps);
-            cb(moe_out, "ffn_moe_out", il);
+            // optional shared-expert-only bypass (JT_BYPASS_LAYERS): skips routed MoE & cache IO on listed layers
+            static const auto jt_bypass_mask = []() {
+                std::vector<uint8_t> mask(256, 0);
+                const char * env = std::getenv("JT_BYPASS_LAYERS");
+                if (!env || !*env) return mask;
+                const char * p = env;
+                while (*p) {
+                    while (*p == ',' || *p == ' ' || *p == ';') ++p;
+                    if (!*p) break;
+                    char * end1 = nullptr;
+                    long a = std::strtol(p, &end1, 10);
+                    if (end1 == p) break;
+                    long b = a;
+                    if (*end1 == '-') {
+                        char * end2 = nullptr;
+                        b = std::strtol(end1 + 1, &end2, 10);
+                        p = end2;
+                    } else {
+                        p = end1;
+                    }
+                    for (long l = std::max<long>(0, a); l <= std::min<long>(255, b); ++l) mask[(size_t) l] = 1;
+                }
+                return mask;
+            }();
+            static const bool jt_bypass_decode_only = []() {
+                const char * v = std::getenv("JT_BYPASS_DECODE_ONLY");
+                return v && *v && std::atoi(v) != 0;
+            }();
+            const bool bypass_routed = (il >= 0 && il < 256 && jt_bypass_mask[(size_t) il] &&
+                    (!jt_bypass_decode_only || cur->ne[1] <= 16) &&
+                    model.layers[il].ffn_up_shexp && model.layers[il].ffn_gate_shexp && model.layers[il].ffn_down_shexp);
 
             // FFN shared expert
             ggml_tensor * ffn_shexp = llm_build_ffn(ctx0, lctx, nullptr, cur,
@@ -1369,7 +1388,25 @@ ggml_cgraph * llm_build_context::build_deepseek2() {
                     LLM_FFN_SILU, LLM_FFN_PAR, cb, il, gf);
             cb(ffn_shexp, "ffn_shexp", il);
 
-            cur = ggml_add(ctx0, moe_out, ffn_shexp);
+            if (bypass_routed) {
+                cur = ffn_shexp;
+            } else {
+                // MoE branch
+                ggml_tensor * moe_out =
+                    llm_build_moe_ffn(ctx0, lctx, cur,
+                            model.layers[il].ffn_gate_inp,
+                            model.layers[il].ffn_up_exps,
+                            model.layers[il].ffn_gate_exps,
+                            model.layers[il].ffn_down_exps,
+                            model.layers[il].ffn_exp_probs_b,
+                            n_expert, n_expert_used,
+                            LLM_FFN_SILU, hparams.expert_weights_norm,
+                            true, hparams.expert_weights_scale,
+                            (enum llm_expert_gating_func_type) hparams.expert_gating_func,
+                            cb, il, gf, false, model.layers[il].ffn_up_gate_exps);
+                cb(moe_out, "ffn_moe_out", il);
+                cur = ggml_add(ctx0, moe_out, ffn_shexp);
+            }
             cb(cur, "ffn_out", il);
         }
 
@@ -1383,6 +1420,13 @@ ggml_cgraph * llm_build_context::build_deepseek2() {
         inpL = cur;
     }
 
+    if (lctx.dflash.capture) {
+        ggml_tensor * final_norm = llm_build_norm(ctx0, inpL, hparams, model.output_norm,
+                nullptr, LLM_NORM_RMS, cb, -1);
+        cb(final_norm, "l_final", -1);
+        ggml_build_forward_expand(gf, final_norm);
+    }
+
     if (lctx.cparams.mtp) {
         ggml_tensor * mtp_hidden = llm_build_norm(ctx0, inpL, hparams, model.output_norm,
                 nullptr, LLM_NORM_RMS, cb, -1);
@@ -1394,11 +1438,17 @@ ggml_cgraph * llm_build_context::build_deepseek2() {
             return gf;
         }
 
-        if (mtp_hidden->ne[1] > n_outputs) {
-            mtp_hidden = ggml_get_rows(ctx0, mtp_hidden, build_inp_out_ids());
+        if (mtp_hidden->ne[1] > n_outputs && inp_out_ids != nullptr) {
+            mtp_hidden = ggml_get_rows(ctx0, mtp_hidden, inp_out_ids);
         }
         cur = build_output(lctx, ctx0, mtp_hidden, model.output, cb);
+    } else if (n_outputs == 0) {
+        cur = llm_build_norm(ctx0, inpL, hparams, model.output_norm, nullptr, LLM_NORM_RMS, cb, -1);
+        cb(cur, "result_norm", -1);
     } else {
+        if (lctx.dflash.capture && inp_out_ids != nullptr && inpL->ne[1] > n_outputs) {
+            inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
+        }
         cur = build_output(lctx, ctx0, inpL, model.output, model.output_norm, cb);
     }
     cb(cur, "result_output", -1);
