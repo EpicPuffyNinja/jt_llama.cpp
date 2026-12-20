@@ -31,6 +31,7 @@ struct lookup_result {
     ggml_tensor * share_gpu_bias_ids = nullptr;
     ggml_tensor * share_cpu_bias_ids = nullptr;
     bool share_ids_ready = false;
+    int32_t prefill_tiles = 0;
     // The cached GPU experts of this share-split layer may run concurrently with the CPU experts
     // (whenever the share ids are ready).
     bool overlap = false;
@@ -98,8 +99,11 @@ public:
     ggml_tensor * get_experts(const ggml_tensor * tensor) const;
     // streaming prefill hooks
     bool prefill_stream_eligible(int32_t il, int64_t n_tokens) const;
+    int32_t prefill_stream_tiles(int32_t il, int64_t n_tokens) const;
     int32_t clamp_ubatch_tokens(int32_t n_tokens) const;
     ggml_tensor * get_stream_experts(int32_t il, const ggml_tensor * tensor, int64_t n_tokens) const;
+    ggml_tensor * get_tile_slot_map(int32_t il, int32_t tile_idx, int64_t n_tokens, int64_t n_expert_used) const;
+    ggml_tensor * get_stream_tile_experts(int32_t il, int32_t tile_idx, const ggml_tensor * tensor, int64_t n_tokens) const;
     void mark_layer_stream_mode(int32_t il, bool streaming);
     int32_t prefill_chunk_size() const;
     // optional cache-biased router nudge (default off)

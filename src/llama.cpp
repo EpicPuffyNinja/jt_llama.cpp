@@ -1048,6 +1048,17 @@ int llama_context::max_nodes(int n_tokens, int n_kv) const {
             max_nodes += (n_iter - 1) * 10 * model.hparams.n_layer;
         }
     }
+    if (moe_cache && n_tokens > 32) {
+        int32_t max_tiles = 1;
+        for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
+            max_tiles = std::max(max_tiles, moe_cache->prefill_stream_tiles((int32_t) il, n_tokens));
+        }
+        if (max_tiles > 1) {
+            const int32_t chunk = std::max<int32_t>(64, moe_cache->prefill_chunk_size() > 0 ? moe_cache->prefill_chunk_size() : n_tokens);
+            const int32_t n_chunks = (n_tokens + chunk - 1) / chunk;
+            max_nodes += (int) model.hparams.n_layer * max_tiles * (8 + 8 * n_chunks);
+        }
+    }
     return max_nodes;
 }
 
@@ -9263,7 +9274,7 @@ static int llama_decode_internal(
         auto tim1 = ggml_time_us();
 #endif
         uint32_t n_tokens = std::min(n_ubatch, n_tokens_all - cur_token);
-        if (lctx.moe_cache && cparams.causal_attn && n_tokens > 32) {
+        if (lctx.moe_cache && cparams.causal_attn && n_tokens > 1) {
             n_tokens = (uint32_t) lctx.moe_cache->clamp_ubatch_tokens((int32_t) n_tokens);
         }
         if (model.arch == LLM_ARCH_INKLING2_LOOP && n_tokens > 1) {
@@ -11579,22 +11590,47 @@ struct llama_context * llama_init_from_model(
             return (!e || !*e) ? true : (std::atoi(e) != 0);
         }();
         size_t max_layer_bytes = 0;
+        int64_t n_expert_max = 0;
         for (const auto & ml : model->layers) {
             size_t lb = 0;
-            if (ml.ffn_up_gate_exps && model->nvme_expert_locs.count(ml.ffn_up_gate_exps)) lb += ggml_nbytes(ml.ffn_up_gate_exps);
-            if (ml.ffn_up_exps      && model->nvme_expert_locs.count(ml.ffn_up_exps))      lb += ggml_nbytes(ml.ffn_up_exps);
-            if (ml.ffn_gate_exps    && model->nvme_expert_locs.count(ml.ffn_gate_exps))    lb += ggml_nbytes(ml.ffn_gate_exps);
-            if (ml.ffn_down_exps    && model->nvme_expert_locs.count(ml.ffn_down_exps))    lb += ggml_nbytes(ml.ffn_down_exps);
+            if (ml.ffn_up_gate_exps && model->nvme_expert_locs.count(ml.ffn_up_gate_exps)) {
+                lb += ggml_nbytes(ml.ffn_up_gate_exps);
+                n_expert_max = std::max(n_expert_max, ml.ffn_up_gate_exps->ne[2]);
+            }
+            if (ml.ffn_up_exps && model->nvme_expert_locs.count(ml.ffn_up_exps)) {
+                lb += ggml_nbytes(ml.ffn_up_exps);
+                n_expert_max = std::max(n_expert_max, ml.ffn_up_exps->ne[2]);
+            }
+            if (ml.ffn_gate_exps && model->nvme_expert_locs.count(ml.ffn_gate_exps)) {
+                lb += ggml_nbytes(ml.ffn_gate_exps);
+                n_expert_max = std::max(n_expert_max, ml.ffn_gate_exps->ne[2]);
+            }
+            if (ml.ffn_down_exps && model->nvme_expert_locs.count(ml.ffn_down_exps)) {
+                lb += ggml_nbytes(ml.ffn_down_exps);
+                n_expert_max = std::max(n_expert_max, ml.ffn_down_exps->ne[2]);
+            }
             if (lb > max_layer_bytes) max_layer_bytes = lb;
         }
+        size_t min_stream_bytes = max_layer_bytes;
+        if (n_expert_max > 0 && max_layer_bytes > 0) {
+            const size_t per_exp = (max_layer_bytes + (size_t) n_expert_max - 1u) / (size_t) n_expert_max;
+            const int32_t cfg_tile = []() {
+                const char * e = std::getenv("JT_PREFILL_TILE_EXPERTS");
+                return (e && *e) ? std::max(0, std::atoi(e)) : 0;
+            }();
+            const int64_t req_tile = cfg_tile > 0
+                    ? std::clamp<int64_t>(cfg_tile, 16, n_expert_max)
+                    : std::min<int64_t>(n_expert_max, std::max<int64_t>(16, (n_expert_max + 7) / 8));
+            min_stream_bytes = (size_t) req_tile * per_exp;
+        }
         const bool can_stream = prefill_stream && max_layer_bytes > 0 &&
-                cparams.moe_cache_size >= max_layer_bytes + (64ULL * 1024ULL * 1024ULL);
+                cparams.moe_cache_size >= min_stream_bytes + (64ULL * 1024ULL * 1024ULL);
         if (!can_stream) {
             LLAMA_LOG_INFO("jt_nvme: clamping n_ubatch %u -> 32 so all prefill & decode route through 3-tier cache\n", cparams.n_ubatch);
             cparams.n_ubatch = 32;
         } else {
-            LLAMA_LOG_INFO("jt_prefill_stream: keeping n_ubatch=%u for 1-pass layer-streaming prefill (layer=%.2f GiB, cache=%.2f GiB)\n",
-                    cparams.n_ubatch, max_layer_bytes / 1073741824.0, cparams.moe_cache_size / 1073741824.0);
+            LLAMA_LOG_INFO("jt_prefill_stream: keeping n_ubatch=%u for 1-pass layer-streaming prefill (layer=%.2f GiB, min_tile=%.2f GiB, cache=%.2f GiB)\n",
+                    cparams.n_ubatch, max_layer_bytes / 1073741824.0, min_stream_bytes / 1073741824.0, cparams.moe_cache_size / 1073741824.0);
         }
     }
 
@@ -12078,6 +12114,36 @@ struct llama_context * llama_init_from_model(
                 }
             }
 
+#ifdef GGML_NUMA_SHARD
+            if (ggml_numa_shard_active() && (cparams.prefetch_experts || cparams.moe_cache_size > 0)) {
+                LLAMA_LOG_ERROR("%s: --numa shard does not support expert prefetch or the MoE cache\n", __func__);
+                llama_free(ctx);
+                return nullptr;
+            }
+
+#endif
+            llama_repack_up_gate_exps(*ctx);
+#ifdef GGML_NUMA_SHARD
+
+            // --numa shard: place the (now final) weights before building graphs
+            if (!llama_numa_place_weights(ctx->model)) {
+                LLAMA_LOG_ERROR("%s: NUMA shard placement of the model weights failed\n", __func__);
+                llama_free(ctx);
+                return nullptr;
+            }
+#endif
+
+            if (cparams.moe_cache_size > 0) {
+                try {
+                    ctx->moe_cache = std::make_unique<llama_moe_cache>(*model, ctx->backends, backend_buft,
+                            cparams.moe_cache_size, cparams.moe_cache_policy, cparams.moe_cache_cpu_share);
+                } catch (const std::exception & e) {
+                    LLAMA_LOG_ERROR("%s: failed to initialize MoE cache: %s\n", __func__, e.what());
+                    llama_free(ctx);
+                    return nullptr;
+                }
+            }
+
             int n_tokens = (int)std::min(cparams.n_ctx, cparams.n_ubatch);
             if (llm_arch_is_dflash_family(model->arch)) {
                 n_tokens = std::min(n_tokens, (int) model->hparams.dflash_block_size);
@@ -12104,39 +12170,11 @@ struct llama_context * llama_init_from_model(
             if (pipeline_parallel) {
                 LLAMA_LOG_INFO("%s: pipeline parallelism enabled (n_copies=%d)\n", __func__, ggml_backend_sched_get_n_copies(ctx->sched));
             }
-
-#ifdef GGML_NUMA_SHARD
-            if (ggml_numa_shard_active() && (cparams.prefetch_experts || cparams.moe_cache_size > 0)) {
-                LLAMA_LOG_ERROR("%s: --numa shard does not support expert prefetch or the MoE cache\n", __func__);
-                llama_free(ctx);
-                return nullptr;
-            }
-
-#endif
-            llama_repack_up_gate_exps(*ctx);
-#ifdef GGML_NUMA_SHARD
-
-            // --numa shard: place the (now final) weights before building graphs
-            if (!llama_numa_place_weights(ctx->model)) {
-                LLAMA_LOG_ERROR("%s: NUMA shard placement of the model weights failed\n", __func__);
-                llama_free(ctx);
-                return nullptr;
-            }
-#endif
-
-            if (cparams.moe_cache_size > 0) {
-                try {
-                    ctx->moe_cache = std::make_unique<llama_moe_cache>(*model, ctx->backends, backend_buft,
-                            cparams.moe_cache_size, cparams.moe_cache_policy, cparams.moe_cache_cpu_share);
-                    ggml_backend_sched_set_copy_callback(ctx->sched, llama_context::sched_copy_moe_cache, ctx);
-                    ggml_backend_sched_set_expert_range_copy_callback(ctx->sched,
-                            llama_context::sched_copy_moe_cache_expert_range,
-                            ctx->moe_cache->copy_expert_range_min_tokens(), ctx);
-                } catch (const std::exception & e) {
-                    LLAMA_LOG_ERROR("%s: failed to initialize MoE cache: %s\n", __func__, e.what());
-                    llama_free(ctx);
-                    return nullptr;
-                }
+            if (ctx->moe_cache) {
+                ggml_backend_sched_set_copy_callback(ctx->sched, llama_context::sched_copy_moe_cache, ctx);
+                ggml_backend_sched_set_expert_range_copy_callback(ctx->sched,
+                        llama_context::sched_copy_moe_cache_expert_range,
+                        ctx->moe_cache->copy_expert_range_min_tokens(), ctx);
             }
 
             // build worst-case graph

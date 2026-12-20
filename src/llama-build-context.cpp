@@ -2041,7 +2041,7 @@ llm_expert_gating_func_type   gating_op,
 
     // when routed experts run on CPU without a GPU moe_cache split, tag the shared-expert subgraph
     // with 0xfe so the scheduler overlaps it on CUDA while CPU chews through routed experts
-    if (!share_ids_ready && !cache_ids && graph && llm_moe_cache_detail::overlap_extra() != nullptr) {
+    if (!share_ids_ready && !cache_ids && cache_lookup.prefill_tiles <= 1 && graph && llm_moe_cache_detail::overlap_extra() != nullptr) {
         const int n_before = graph->n_nodes;
         ggml_build_forward_expand(graph, llm_moe_cache_detail::overlap_extra());
         for (int k = n_before; k < graph->n_nodes; ++k) {
@@ -2090,7 +2090,7 @@ llm_expert_gating_func_type   gating_op,
         const bool host_routed_moe = is_host_buf(up_gate_exps) || is_host_buf(up_exps) || is_host_buf(down_exps);
 
         if (env_budget > 0 && lctx.spec_verify_active && n_tokens > 1 &&
-                !cache_ids && !share_ids_ready && host_routed_moe &&
+                !cache_ids && !share_ids_ready && cache_lookup.prefill_tiles <= 1 && host_routed_moe &&
                 lctx.backend_cpu != nullptr && !weight_before_ffn && n_expert <= 2048) {
             static jt_union_cfg cfg;
             cfg.budget   = env_budget;
@@ -2630,6 +2630,94 @@ llm_expert_gating_func_type   gating_op,
             return result;
         }
         if (!cache_ids) cached_up_gate = cached_up = cached_gate = cached_down = nullptr;
+    }
+
+    // sub-layer tile-streaming prefill: stream E_tile experts per double-buffered bank so models whose
+    // full MoE layer exceeds half of Tier-1 VRAM still overlap NVMe + H2D with GPU MMQ_ID bit-exact
+    if (cache_lookup.prefill_tiles > 1 && lctx.moe_cache && graph &&
+            !share_ids_ready && can_use_fmoe && !weight_before_ffn && !nt_experts &&
+            lctx.lora_adapters.empty() && lctx.cparams.fused_mmad &&
+            !up_gate_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b && !down_exps_s &&
+            (up_gate_exps != nullptr || (lctx.cparams.fused_moe_up_gate && up_exps->type == gate_exps->type)) &&
+            lctx.model.hadamard_rotation(up_exps) == nullptr &&
+            lctx.model.hadamard_rotation(gate_exps) == nullptr &&
+            lctx.model.hadamard_rotation(up_gate_exps) == nullptr &&
+            lctx.model.hadamard_rotation(down_exps) == nullptr) {
+        const ggml_backend_t cache_backend = lctx.moe_cache->backend(il);
+        const int64_t tile_chunk_cfg = lctx.moe_cache->prefill_chunk_size();
+        const int64_t tile_chunk = std::max<int64_t>(32, tile_chunk_cfg > 0 ? tile_chunk_cfg : n_tokens);
+        // split evenly so no tail chunk drops to <= 16 tokens (which would enter MMVQ instead of MMQ_ID)
+        int64_t n_tile_chunks = (n_tokens + tile_chunk - 1) / tile_chunk;
+        while (n_tile_chunks > 1 && (n_tokens / n_tile_chunks) <= 16) {
+            --n_tile_chunks;
+        }
+        const int64_t base_chunk_len = n_tokens / n_tile_chunks;
+        const int64_t chunk_rem      = n_tokens % n_tile_chunks;
+        ggml_tensor * lookup_ids = ggml_is_contiguous(selected_experts) ? selected_experts :
+                ggml_cont(ctx, selected_experts);
+        if (n_tokens > 1) {
+            lookup_ids = ggml_reshape_1d(ctx, lookup_ids, ggml_nelements(lookup_ids));
+        }
+        ggml_tensor * layer_out = nullptr;
+        for (int32_t ti = 0; ti < cache_lookup.prefill_tiles; ++ti) {
+            ggml_tensor * tile_slot_map = lctx.moe_cache->get_tile_slot_map(il, ti, n_tokens, n_expert_used);
+            ggml_tensor * t_up_gate = lctx.moe_cache->get_stream_tile_experts(il, ti, up_gate_exps, n_tokens);
+            ggml_tensor * t_up      = lctx.moe_cache->get_stream_tile_experts(il, ti, up_exps, n_tokens);
+            ggml_tensor * t_gate    = lctx.moe_cache->get_stream_tile_experts(il, ti, gate_exps, n_tokens);
+            ggml_tensor * t_down    = lctx.moe_cache->get_stream_tile_experts(il, ti, down_exps, n_tokens);
+            GGML_ASSERT(tile_slot_map && t_down && (up_gate_exps ? t_up_gate != nullptr : (t_up != nullptr && t_gate != nullptr)));
+            ggml_tensor * tile_ids_1d = ggml_get_rows(ctx, tile_slot_map, lookup_ids);
+            if (lctx.moe_cache->requires_token_geometry_maps()) {
+                llama_moe_cache_policy_detail::set_lookup_geometry(tile_ids_1d, n_expert_used);
+            }
+            cb(tile_ids_1d, "lru_cache_slot_ids", il);
+            llm_moe_cache_detail::mark_share_lookup_boundary(tile_ids_1d);
+            ggml_backend_sched_set_tensor_backend(lctx.sched, tile_ids_1d, cache_backend);
+            ggml_tensor * tile_ids = ggml_reshape_2d(ctx, tile_ids_1d, n_expert_used, n_tokens);
+
+            ggml_tensor * tile_out = nullptr;
+            int64_t off = 0;
+            for (int64_t ci = 0; ci < n_tile_chunks; ++ci) {
+                const int64_t len = base_chunk_len + (ci < chunk_rem ? 1 : 0);
+                ggml_tensor * cur_c = (n_tile_chunks == 1) ? cur :
+                        ggml_view_3d(ctx, cur, n_embd, 1, len, cur->nb[1], cur->nb[2], (size_t) off * cur->nb[2]);
+                ggml_tensor * ids_c = (n_tile_chunks == 1) ? tile_ids :
+                        ggml_view_2d(ctx, tile_ids, n_expert_used, len, tile_ids->nb[1], (size_t) off * tile_ids->nb[1]);
+                ggml_tensor * w_c = (n_tile_chunks == 1) ? weights :
+                        ggml_view_3d(ctx, weights, 1, n_expert_used, len, weights->nb[1], weights->nb[2], (size_t) off * weights->nb[2]);
+                ggml_tensor * par_c = nullptr;
+                if (up_gate_exps) {
+                    if (type_op == LLM_FFN_SWIGLU_OAI || type_op == LLM_FFN_SITU) {
+                        par_c = ggml_moe_up_gate_ext(ctx, t_up_gate, nullptr, cur_c, ids_c, nullptr, nullptr, fused_up_gate_op());
+                    } else {
+                        par_c = ggml_moe_up_gate(ctx, t_up_gate, nullptr, cur_c, ids_c,
+                                type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_GELU);
+                    }
+                } else {
+                    if (type_op == LLM_FFN_SWIGLU_OAI || type_op == LLM_FFN_SITU) {
+                        par_c = ggml_moe_up_gate_ext(ctx, t_up, t_gate, cur_c, ids_c, nullptr, nullptr, fused_up_gate_op());
+                    } else {
+                        par_c = ggml_moe_up_gate(ctx, t_up, t_gate, cur_c, ids_c,
+                                type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_GELU);
+                    }
+                }
+                set_fused_up_gate_params(par_c);
+                ggml_tensor * exp_c = ggml_mul_mat_id(ctx, t_down, par_c, ids_c);
+                if (lctx.cparams.force_experts_offload_device) {
+                    exp_c->op_params[11] = lctx.model.default_layer_device[il] + 1;
+                }
+                ggml_tensor * res_c = ggml_mul_multi_add(ctx, exp_c, w_c);
+                tile_out = tile_out ? ggml_concat(ctx, tile_out, res_c, 1) : res_c;
+                ggml_build_forward_expand(graph, tile_out);
+                off += len;
+            }
+            layer_out = layer_out ? ggml_add(ctx, layer_out, tile_out) : tile_out;
+            ggml_build_forward_expand(graph, layer_out);
+        }
+        if (add_input) {
+            layer_out = ggml_add(ctx, layer_out, input);
+        }
+        return layer_out;
     }
 
     // chunk streaming prefill inside the layer so one cache_lookup feeds all chunks

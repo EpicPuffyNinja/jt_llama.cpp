@@ -220,7 +220,7 @@ void ggml_cuda_op_mul_mat_vec_q_3D(
 
     ggml_cuda_op_mul_mat_vec_q_impl(ctx, src0->type,
         ne00, ne0, dst->ne[2],
-        src0->nb[2], src1_row_size, dst->nb[2], 0, 0,
+        src0->nb[2], src1_ncols*src1_row_size, dst->nb[2], 0, 0,
         src0_dd_i, nullptr, src1_ddq_i, dst_dd_i, nullptr, nullptr, nullptr,
         row_low, row_high, src1_ncols,
         src1_padded_row_size, GGML_UNARY_OP_COUNT, 0.0f, 0.0f, 0.0f, stream);

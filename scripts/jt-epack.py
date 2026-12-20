@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Pack MoE expert tensors (gate/up/down) from GGUF shard(s) into a single
-4 KiB-aligned contiguous .epack sidecar (JTEPK001 v1) for 1-SQE io_uring decode.
+aligned contiguous .epack sidecar (JTEPK001 v1 uniform, or JTEPK002 v2
+per-layer descriptor for mixed-quant / leading-dense models) for 1-SQE io_uring decode.
 
 Usage:
   python3 scripts/jt-epack.py /path/to/model_dir -o /mnt/nvme/model.epack
@@ -206,8 +207,9 @@ def main():
     ap = argparse.ArgumentParser(description="Pack MoE expert weights from GGUF shards into a contiguous .epack sidecar.")
     ap.add_argument("gguf", help="GGUF file, first shard, or directory containing .gguf shards")
     ap.add_argument("-o", "--out", required=True, help="Output .epack file path")
-    ap.add_argument("--stride-mib", type=int, default=4,
-                    help="Record stride alignment in MiB (default: 4; use 0 for compact 4 KiB-aligned records)")
+    ap.add_argument("--stride-mib", type=int, default=-1,
+                    help="Record stride alignment in MiB (-1 = auto: 4 for v1 uniform, 1 for v2 mixed; 0 = 4 KiB compact)")
+    ap.add_argument("--v2", action="store_true", help="Force JTEPK002 v2 per-layer table format")
     ap.add_argument("--dry-run", action="store_true", help="Inspect layout and print sizes without writing")
     ap.add_argument("--no-verify", action="store_true", help="Skip sampled byte-exact readback check")
     args = ap.parse_args()
@@ -222,18 +224,20 @@ def main():
             info["file_idx"] = fidx
             all_tensors[name] = info
 
-    # discover MoE layers from tensor names
-    layer_ids = set()
+    # discover total layer count and MoE layers from tensor names
+    moe_layer_ids = set()
+    all_layer_ids = set()
     for name in all_tensors:
+        m_any = re.match(r"^blk\.(\d+)\.", name)
+        if m_any:
+            all_layer_ids.add(int(m_any.group(1)))
         m = re.match(r"^blk\.(\d+)\.ffn_(?:up_gate|gate|up|down)_exps\.weight$", name)
         if m:
-            layer_ids.add(int(m.group(1)))
-    if not layer_ids:
+            moe_layer_ids.add(int(m.group(1)))
+    if not moe_layer_ids:
         raise SystemExit("no MoE expert tensors (blk.*.ffn_*_exps.weight) found")
 
-    n_layers = max(layer_ids) + 1
-    if len(layer_ids) != n_layers:
-        raise SystemExit(f"non-contiguous MoE layers ({len(layer_ids)} found, max={n_layers - 1}); uniform MoE layout required")
+    n_layers = max(all_layer_ids | moe_layer_ids) + 1
 
     # match layer_experts() part order in src/llama-moe-cache.cpp
     locs = []
@@ -251,9 +255,9 @@ def main():
             if u in all_tensors: parts.append(all_tensors[u])
         if d in all_tensors:
             parts.append(all_tensors[d])
-        if not parts:
-            raise SystemExit(f"missing expert tensors at layer {il}")
 
+        if len(parts) > 4:
+            raise SystemExit(f"epack supports at most 4 parts per expert (layer {il} has {len(parts)})")
         for p in parts:
             if len(p["dims"]) < 3:
                 raise SystemExit(f"expected 3D expert tensor at layer {il}, got dims={p['dims']}")
@@ -264,38 +268,168 @@ def main():
                 raise SystemExit(f"mismatched expert count at layer {il}: {ne} vs {n_expert}")
         locs.append(parts)
 
-    n_parts = len(locs[0])
-    if n_parts > 4:
-        raise SystemExit(f"epack v1 supports at most 4 parts per expert (got {n_parts})")
-
-    part_sizes = [0, 0, 0, 0]
-    part_offs = [0, 0, 0, 0]
-    rec_sum = 0
-    for ip in range(n_parts):
-        sz0 = locs[0][ip]["nbytes"] // n_expert
+    first_moe = min(moe_layer_ids)
+    ref_parts = [p["nbytes"] // n_expert for p in locs[first_moe]]
+    is_uniform = (len(moe_layer_ids) == n_layers)
+    if is_uniform:
         for il in range(n_layers):
-            if len(locs[il]) != n_parts:
-                raise SystemExit(f"layer {il} has {len(locs[il])} parts, expected {n_parts}")
-            szi = locs[il][ip]["nbytes"] // n_expert
-            if szi != sz0:
-                raise SystemExit(f"non-uniform expert size at L{il} part {ip}: {szi} vs {sz0} (mixed quant layers not supported by v1 .epack)")
-        part_sizes[ip] = sz0
-        part_offs[ip] = rec_sum
-        rec_sum += sz0
+            cur = [p["nbytes"] // n_expert for p in locs[il]]
+            if cur != ref_parts:
+                is_uniform = False
+                break
 
-    read_len = align_up(rec_sum, 4096)
-    if args.stride_mib > 0:
-        stride_unit = args.stride_mib * 1048576
-        record_stride = align_up(read_len, stride_unit)
-        data_offset = record_stride
-    else:
-        record_stride = read_len
-        data_offset = 4096
+    use_v2 = args.v2 or (not is_uniform)
+    stride_mib = args.stride_mib
+    if stride_mib < 0:
+        stride_mib = 1 if use_v2 else 4
 
-    total_bytes = data_offset + n_layers * n_expert * record_stride
-    print(f"Layout: {n_layers} layers x {n_expert} experts x {n_parts} parts")
-    print(f"  part_sizes={part_sizes[:n_parts]} sum={rec_sum} read_len={read_len} "
-          f"record_stride={record_stride} data_offset={data_offset} total={total_bytes / (1024**3):.2f} GiB")
+    if not use_v2:
+        n_parts = len(locs[0])
+        part_sizes = [0, 0, 0, 0]
+        part_offs = [0, 0, 0, 0]
+        rec_sum = 0
+        for ip in range(n_parts):
+            sz0 = locs[0][ip]["nbytes"] // n_expert
+            part_sizes[ip] = sz0
+            part_offs[ip] = rec_sum
+            rec_sum += sz0
+
+        read_len = align_up(rec_sum, 4096)
+        if stride_mib > 0:
+            stride_unit = stride_mib * 1048576
+            record_stride = align_up(read_len, stride_unit)
+            data_offset = record_stride
+        else:
+            record_stride = read_len
+            data_offset = 4096
+
+        total_bytes = data_offset + n_layers * n_expert * record_stride
+        print(f"Layout (JTEPK001 v1): {n_layers} layers x {n_expert} experts x {n_parts} parts")
+        print(f"  part_sizes={part_sizes[:n_parts]} sum={rec_sum} read_len={read_len} "
+              f"record_stride={record_stride} data_offset={data_offset} total={total_bytes / (1024**3):.2f} GiB")
+
+        if args.dry_run:
+            print("Dry run complete.")
+            return
+
+        out_dir = os.path.dirname(os.path.abspath(args.out))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+        hdr = struct.pack(
+            "<8sIIIIQQQ4Q4Q",
+            b"JTEPK001", 1, n_layers, n_expert, n_parts,
+            record_stride, data_offset, read_len,
+            *part_sizes, *part_offs,
+        )
+
+        fhs = [open(sp, "rb") for sp in shards]
+        try:
+            with open(args.out, "wb") as out:
+                out.write(hdr)
+                out.write(b"\x00" * (data_offset - len(hdr)))
+
+                rec = bytearray(record_stride)
+                rec_mv = memoryview(rec)
+
+                for il in range(n_layers):
+                    tbufs = []
+                    for ip in range(n_parts):
+                        info = locs[il][ip]
+                        fh = fhs[info["file_idx"]]
+                        fh.seek(info["file_offs"])
+                        buf = fh.read(part_sizes[ip] * n_expert)
+                        if len(buf) != part_sizes[ip] * n_expert:
+                            raise SystemExit(f"short read at L{il} part {ip}")
+                        tbufs.append(memoryview(buf))
+
+                    for e in range(n_expert):
+                        for ip in range(n_parts):
+                            psz = part_sizes[ip]
+                            po = part_offs[ip]
+                            rec_mv[po:po + psz] = tbufs[ip][e * psz:(e + 1) * psz]
+                        out.write(rec_mv)
+
+                    if (il + 1) % 10 == 0 or il == n_layers - 1:
+                        print(f"  packed layer {il + 1}/{n_layers}", flush=True)
+
+                out.flush()
+                os.fsync(out.fileno())
+
+            if not args.no_verify:
+                sample_layers = sorted({0, n_layers // 2, n_layers - 1})
+                sample_experts = sorted({0, n_expert // 2, n_expert - 1})
+                with open(args.out, "rb") as vf:
+                    for il in sample_layers:
+                        for e in sample_experts:
+                            vf.seek(data_offset + (il * n_expert + e) * record_stride)
+                            got = vf.read(rec_sum)
+                            for ip in range(n_parts):
+                                info = locs[il][ip]
+                                psz = part_sizes[ip]
+                                po = part_offs[ip]
+                                fh = fhs[info["file_idx"]]
+                                fh.seek(info["file_offs"] + e * psz)
+                                want = fh.read(psz)
+                                if got[po:po + psz] != want:
+                                    raise SystemExit(f"VERIFY MISMATCH at L{il} E{e} part {ip}")
+                print(f"Verified {len(sample_layers) * len(sample_experts)} sampled experts bit-exact.")
+        finally:
+            for fh in fhs:
+                fh.close()
+
+        print(f"Done: {args.out} ({os.path.getsize(args.out) / (1024**3):.2f} GiB)")
+        return
+
+    # JTEPK002 v2: per-layer descriptor table supporting mixed-quant and dense layers
+    table_offset = 4096
+    entry_size = 88  # <IIQQ4Q4Q
+    layer_align = 1048576 if stride_mib > 0 else 4096
+    data_offset = align_up(table_offset + n_layers * entry_size, layer_align)
+
+    descs = []
+    cur_off = data_offset
+    max_parts = 0
+    max_read_len = 0
+    max_record_stride = 0
+    raw_moe_bytes = 0
+    distinct_sigs = {}
+
+    for il in range(n_layers):
+        parts = locs[il]
+        n_parts = len(parts)
+        if n_parts == 0:
+            descs.append((0, 0, 0, 0, [0, 0, 0, 0], [0, 0, 0, 0], 0))
+            continue
+        max_parts = max(max_parts, n_parts)
+        part_sizes = [0, 0, 0, 0]
+        part_offs = [0, 0, 0, 0]
+        rec_sum = 0
+        for ip in range(n_parts):
+            psz = parts[ip]["nbytes"] // n_expert
+            part_sizes[ip] = psz
+            part_offs[ip] = rec_sum
+            rec_sum += psz
+        read_len = align_up(rec_sum, 4096)
+        if stride_mib > 0:
+            record_stride = align_up(read_len, stride_mib * 1048576)
+        else:
+            record_stride = read_len
+        cur_off = align_up(cur_off, layer_align)
+        layer_offset = cur_off
+        cur_off += n_expert * record_stride
+        raw_moe_bytes += n_expert * rec_sum
+        max_read_len = max(max_read_len, read_len)
+        max_record_stride = max(max_record_stride, record_stride)
+        sig = tuple(part_sizes[:n_parts])
+        distinct_sigs.setdefault(sig, []).append(il)
+        descs.append((n_parts, read_len, layer_offset, record_stride, part_sizes, part_offs, rec_sum))
+
+    total_bytes = cur_off
+    pad_ratio = total_bytes / max(1, raw_moe_bytes)
+    print(f"Layout (JTEPK002 v2): {len(moe_layer_ids)}/{n_layers} MoE layers x {n_expert} experts (max_parts={max_parts}, stride_mib={stride_mib})")
+    print(f"  distinct layer quants={len(distinct_sigs)}, max_read_len={max_read_len / 1048576:.3f} MiB, "
+          f"max_stride={max_record_stride / 1048576:.2f} MiB, total={total_bytes / (1024**3):.2f} GiB ({pad_ratio:.3f}x raw)")
 
     if args.dry_run:
         print("Dry run complete.")
@@ -305,23 +439,36 @@ def main():
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
-    hdr = struct.pack(
-        "<8sIIIIQQQ4Q4Q",
-        b"JTEPK001", 1, n_layers, n_expert, n_parts,
-        record_stride, data_offset, read_len,
-        *part_sizes, *part_offs,
+    hdr_v2 = struct.pack(
+        "<8sIIIIQQQQ",
+        b"JTEPK002", 2, n_layers, n_expert, max_parts,
+        table_offset, data_offset, max_read_len, max_record_stride,
     )
 
     fhs = [open(sp, "rb") for sp in shards]
     try:
-        with open(args.out, "wb") as out:
-            out.write(hdr)
-            out.write(b"\x00" * (data_offset - len(hdr)))
+        with open(args.out, "wb", buffering=16 * 1024 * 1024) as out:
+            out.write(hdr_v2)
+            out.write(b"\x00" * (table_offset - len(hdr_v2)))
+            for (n_parts, read_len, layer_offset, record_stride, part_sizes, part_offs, _rec_sum) in descs:
+                out.write(struct.pack(
+                    "<IIQQ4Q4Q",
+                    n_parts, read_len, layer_offset, record_stride,
+                    *part_sizes, *part_offs,
+                ))
+            pad0 = data_offset - out.tell()
+            if pad0:
+                out.write(b"\x00" * pad0)
 
-            rec = bytearray(record_stride)
-            rec_mv = memoryview(rec)
-
+            done_moe = 0
             for il in range(n_layers):
+                n_parts, read_len, layer_offset, record_stride, part_sizes, part_offs, _rec_sum = descs[il]
+                if n_parts == 0:
+                    continue
+                pad_l = layer_offset - out.tell()
+                if pad_l:
+                    out.write(b"\x00" * pad_l)
+
                 tbufs = []
                 for ip in range(n_parts):
                     info = locs[il][ip]
@@ -332,6 +479,8 @@ def main():
                         raise SystemExit(f"short read at L{il} part {ip}")
                     tbufs.append(memoryview(buf))
 
+                rec = bytearray(record_stride)
+                rec_mv = memoryview(rec)
                 for e in range(n_expert):
                     for ip in range(n_parts):
                         psz = part_sizes[ip]
@@ -339,19 +488,21 @@ def main():
                         rec_mv[po:po + psz] = tbufs[ip][e * psz:(e + 1) * psz]
                     out.write(rec_mv)
 
-                if (il + 1) % 10 == 0 or il == n_layers - 1:
-                    print(f"  packed layer {il + 1}/{n_layers}", flush=True)
+                done_moe += 1
+                if done_moe % 10 == 0 or done_moe == len(moe_layer_ids):
+                    print(f"  packed MoE layer {done_moe}/{len(moe_layer_ids)} (L{il:02d})", flush=True)
 
             out.flush()
             os.fsync(out.fileno())
 
         if not args.no_verify:
-            sample_layers = sorted({0, n_layers // 2, n_layers - 1})
+            sample_layers = sorted({ils[0] for ils in distinct_sigs.values()} | {min(moe_layer_ids), max(moe_layer_ids)})
             sample_experts = sorted({0, n_expert // 2, n_expert - 1})
             with open(args.out, "rb") as vf:
                 for il in sample_layers:
+                    n_parts, _rlen, layer_offset, record_stride, part_sizes, part_offs, rec_sum = descs[il]
                     for e in sample_experts:
-                        vf.seek(data_offset + (il * n_expert + e) * record_stride)
+                        vf.seek(layer_offset + e * record_stride)
                         got = vf.read(rec_sum)
                         for ip in range(n_parts):
                             info = locs[il][ip]
@@ -362,7 +513,7 @@ def main():
                             want = fh.read(psz)
                             if got[po:po + psz] != want:
                                 raise SystemExit(f"VERIFY MISMATCH at L{il} E{e} part {ip}")
-            print(f"Verified {len(sample_layers) * len(sample_experts)} sampled experts bit-exact.")
+            print(f"Verified {len(sample_layers) * len(sample_experts)} sampled experts across {len(sample_layers)} layers bit-exact.")
     finally:
         for fh in fhs:
             fh.close()

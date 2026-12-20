@@ -67,6 +67,19 @@ static bool same_layout(const std::vector<ggml_tensor *> & a, const std::vector<
     return true;
 }
 
+static bool same_shape_quant(const std::vector<ggml_tensor *> & a, const std::vector<ggml_tensor *> & b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!ggml_are_same_shape(a[i], b[i])) return false;
+        if (!ggml_is_quantized(a[i]->type) || !ggml_is_quantized(b[i]->type)) return false;
+        if (a[i]->type == GGML_TYPE_NVFP4_KS || a[i]->type == GGML_TYPE_F8_E4M3_KS || a[i]->type == GGML_TYPE_F8_E4M3_B128 ||
+            b[i]->type == GGML_TYPE_NVFP4_KS || b[i]->type == GGML_TYPE_F8_E4M3_KS || b[i]->type == GGML_TYPE_F8_E4M3_B128) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The weight t reads: itself, or the whole view it aliases.
 static const ggml_tensor * weight_of(const ggml_tensor * t) {
     while (t->view_src && t->view_offs == 0 && t->view_src->type == t->type &&
@@ -129,6 +142,12 @@ lookup_result lookup(
     const bool use_prefill_stream = lctx.moe_cache->prefill_stream_eligible(il, n_tokens);
     lctx.moe_cache->mark_layer_stream_mode(il, use_prefill_stream);
     if (use_prefill_stream) {
+        const int32_t n_tiles = lctx.moe_cache->prefill_stream_tiles(il, n_tokens);
+        if (n_tiles > 1) {
+            // multi-tile streaming builds per-tile slot_map lookups inside llm_build_moe_ffn
+            result.prefill_tiles = n_tiles;
+            return result;
+        }
         result.cached_up_gate = lctx.moe_cache->get_stream_experts(il, up_gate_exps, n_tokens);
         result.cached_up = lctx.moe_cache->get_stream_experts(il, up_exps, n_tokens);
         result.cached_gate = lctx.moe_cache->get_stream_experts(il, gate_exps, n_tokens);
@@ -264,6 +283,8 @@ struct llama_moe_cache::impl {
         std::vector<ggml_tensor *> ref;
         std::vector<int32_t> layers;
         std::vector<ggml_tensor *> banks;
+        std::vector<size_t> bank_part_stride;
+        bool mixed_quant = false;
         size_t host_bytes = 0;
         size_t expert_bytes = 0;
         double coverage = 0.0;
@@ -307,13 +328,16 @@ struct llama_moe_cache::impl {
         // streaming prefill state (double-buffered VRAM views + bounce ring)
         bool     stream_eligible = false;
         bool     stream_double_buf = false;
-        int32_t  stream_reserved_slots = 0; // n_expert (single) or 2*n_expert (double)
+        int32_t  stream_tile_experts = 0;   // experts per tile (== n_expert for full-layer)
+        int32_t  stream_n_tiles = 1;        // ceil(n_expert / stream_tile_experts)
+        int32_t  stream_reserved_slots = 0; // tile (single) or 2*tile (double)
         int32_t  stream_warm_slots = 0;     // n_slots - stream_reserved_slots
         int32_t  n_unpinned_owners = 0;
         std::vector<ggml_tensor *> stream_views[2];
         ggml_backend_buffer_ptr bounce_buffer;
         uint8_t * bounce_base_aligned = nullptr;
         size_t   bounce_slot_stride = 0;
+        int32_t  bounce_n_slots = 0;
         std::vector<size_t> bounce_part_offs;
         std::vector<uint16_t> bounce_head_pad;
     };
@@ -324,6 +348,18 @@ struct llama_moe_cache::impl {
         int32_t next_stream_il = -1;
         bool    in_stream_graph = false;
         ggml_tensor * slot_map = nullptr;
+        std::vector<ggml_tensor *> tile_slot_maps;
+        std::vector<ggml_tensor *> stream_views[2];
+        // per-layer .epack metadata (populated for both JTEPK001 v1 and JTEPK002 v2)
+        bool     epack_enabled = false;
+        uint64_t epack_layer_offset = 0;
+        uint64_t epack_record_stride = 0;
+        uint32_t epack_read_len = 0;
+        size_t   epack_part_offs[4] = { 0, 0, 0, 0 };
+        bool     decode_stripe_enabled = false;
+        uint64_t decode_stripe_layer_offset = 0;
+        uint64_t decode_stripe_record_stride = 0;
+        uint32_t decode_stripe_read_len = 0;
         ggml_tensor * gpu_map = nullptr;
         ggml_tensor * cpu_map = nullptr;
         ggml_tensor * gpu_bias_map = nullptr;
@@ -470,16 +506,17 @@ struct llama_moe_cache::impl {
     int32_t nvme_rd_admit_max_rank = -1;
     llama_nvme_uring nvme_ring;
     struct nvme_req_meta {
-        bool     active     = false;
-        int32_t  group_idx  = -1;
-        int32_t  ram_slot   = -1;
-        uint16_t part_idx   = 0;
-        uint16_t file_idx   = 0;
-        uint8_t  drive      = 0;
-        uint16_t head_pad   = 0;
-        uint64_t align_offs = 0;
-        uint32_t align_len  = 0;
-        uint32_t valid_len  = 0;
+        bool     active      = false;
+        int32_t  group_idx   = -1;
+        int32_t  layer_owner = -1;
+        int32_t  ram_slot    = -1;
+        uint16_t part_idx    = 0;
+        uint16_t file_idx    = 0;
+        uint8_t  drive       = 0;
+        uint16_t head_pad    = 0;
+        uint64_t align_offs  = 0;
+        uint32_t align_len   = 0;
+        uint32_t valid_len   = 0;
     };
     std::vector<nvme_req_meta> nvme_meta_pool;
     std::vector<uint16_t>      nvme_meta_free;
@@ -583,6 +620,8 @@ struct llama_moe_cache::impl {
     size_t   nvme_dec_d1_bytes          = 0;
     bool     prefill_stream_enabled = true;
     int32_t  prefill_stream_min_tokens = -1; // -1 = auto (512 when streaming bank would evict >=33% of cache)
+    int32_t  prefill_tile_experts_cfg = 0;   // 0 = auto (full-layer if 2*E fits, else largest 2*E_tile <= n_slots)
+    bool     unified_mixed_quant = true;     // merge mixed-quant layers with identical shapes into one VRAM/RAM pool
     int32_t  prefill_chunk = 256;
     int32_t  prefill_seed_vram_cfg = 16;
     int32_t  prefill_seed_ram_cfg = 24;
@@ -598,6 +637,10 @@ struct llama_moe_cache::impl {
     float    cache_router_bias = 0.0f;
     float    cache_router_ram_bias = 0.0f;
     bool     cache_router_bias_enabled = false;
+    float    gate_renorm_gamma = 0.0f;
+    float    gate_renorm_max = 6.0f;
+    size_t   gate_renorm_applied = 0;
+    size_t   gate_renorm_skipped = 0;
     std::vector<uint8_t> cache_router_layer_mask;
     std::vector<float>   router_bias_tmp;
     bool     pref_use_slab = false;
@@ -608,6 +651,9 @@ struct llama_moe_cache::impl {
     bool     stream_pass_active = false;
     int32_t  stream_active_group = -1;
     int32_t  pref_il = -1;
+    int32_t  pref_tile_idx = 0;
+    int32_t  pref_e_lo = 0;
+    int32_t  pref_e_hi = 0;
     int32_t  pref_bank = 0;
     bool     pref_bank_writable = false;
     bool     pref_active_known = false;
@@ -615,12 +661,20 @@ struct llama_moe_cache::impl {
     std::vector<uint8_t> pref_loaded;
     std::vector<uint8_t> pref_active_mask;
     std::vector<int32_t> stream_identity_map;
+    std::vector<int32_t> stream_tile_map;
+    int32_t  stream_cached_sel_il = -1;
+    std::vector<uint8_t> stream_cached_active_mask;
+    std::vector<uint32_t> stream_cached_freq;
+    int32_t  stream_cached_n_active = 0;
     int32_t  stream_last_il[2] = { -1, -1 };
+    int32_t  stream_last_e_lo[2] = { 0, 0 };
+    int32_t  stream_last_e_hi[2] = { 0, 0 };
     std::vector<uint8_t> stream_last_active[2];
     // bounce slot states: 0=FREE, 1=IO_INFLIGHT, 2=STAGED_WAIT_BANK, 3=H2D_UNRECORDED, 4=H2D_WAIT_EVENT
     uint8_t  bounce_state[STREAM_BOUNCE_SLOTS] = { 0 };
     uint8_t  bounce_io_rem[STREAM_BOUNCE_SLOTS] = { 0 };
     int32_t  bounce_layer[STREAM_BOUNCE_SLOTS] = { 0 };
+    int32_t  bounce_tile_idx[STREAM_BOUNCE_SLOTS] = { 0 };
     int32_t  bounce_expert[STREAM_BOUNCE_SLOTS] = { 0 };
     int32_t  bounce_slab_idx[STREAM_BOUNCE_SLOTS] = { 0 };
     int32_t  bounce_ev_slot[STREAM_BOUNCE_SLOTS] = { 0 };
@@ -634,6 +688,7 @@ struct llama_moe_cache::impl {
     int32_t  next_ring_ev = 0;
     uint64_t ring_gen_counter = 1;
     int32_t  unrecorded_h2d_count = 0;
+    int32_t  active_bounce_slots = STREAM_BOUNCE_SLOTS;
     size_t   bounce_io_inflight_total = 0;
     uint64_t pp_calls = 0;
     uint64_t pp_tokens = 0;
@@ -663,19 +718,19 @@ struct llama_moe_cache::impl {
     std::vector<uint8_t>    bg_active_mask_buf;
     int64_t                 bg_job_start_us = 0;
 
-    uint8_t * nvme_ram_slot_ptr(const group & g, int32_t rs, size_t ip) const {
+    uint8_t * nvme_ram_slot_ptr(const group & g, const layer & l, int32_t rs, size_t ip) const {
         if (g.epack_enabled) {
-            return g.ram_base_aligned + (size_t) rs * g.epack_slot_stride + g.epack_part_offs[ip];
+            return g.ram_base_aligned + (size_t) rs * g.epack_slot_stride + l.epack_part_offs[ip];
         }
         return g.ram_base_aligned + g.ram_part_offset[ip] + (size_t) rs * g.ram_part_stride[ip];
     }
 
-    const uint8_t * nvme_ram_expert_ptr(const group & g, int32_t rs, size_t ip) const {
+    const uint8_t * nvme_ram_expert_ptr(const group & g, const layer & l, int32_t rs, size_t ip) const {
         if (g.epack_enabled) {
-            return nvme_ram_slot_ptr(g, rs, ip);
+            return nvme_ram_slot_ptr(g, l, rs, ip);
         }
         const size_t n_parts = g.banks.size();
-        return nvme_ram_slot_ptr(g, rs, ip) + g.ram_head_pad[(size_t) rs * n_parts + ip];
+        return nvme_ram_slot_ptr(g, l, rs, ip) + g.ram_head_pad[(size_t) rs * n_parts + ip];
     }
 
     size_t nvme_decode_inflight() const {
@@ -689,8 +744,8 @@ struct llama_moe_cache::impl {
         }
     }
 
-    bool pick_decode_stripe_drive(const group & g, int32_t e) const {
-        if (!decode_stripe_enabled || !g.decode_stripe_enabled) return false;
+    bool pick_decode_stripe_drive(const group & g, const layer & l, int32_t e) const {
+        if (!decode_stripe_enabled || !g.decode_stripe_enabled || !l.decode_stripe_enabled) return false;
         if (decode_stripe_mod > 0) {
             return (e % decode_stripe_mod) == 0;
         }
@@ -703,15 +758,14 @@ struct llama_moe_cache::impl {
     bool nvme_enqueue_expert(int32_t ig, group & g, const layer & l, int32_t e, int32_t rs, bool is_pf) {
         const size_t n_parts = l.nvme_locs.size();
         if (n_parts == 0 || rs < 0 || rs >= g.n_ram_slots) return false;
-        if (g.epack_enabled) {
+        if (g.epack_enabled && l.epack_enabled) {
             g.ram_slot_inflight[(size_t) rs] = 1;
             g.ram_slot_is_pf[(size_t) rs] = is_pf ? 1 : 0;
-            const bool use_d1 = pick_decode_stripe_drive(g, e);
-            const uint64_t rec_idx = (uint64_t) l.owner * (uint64_t) g.cache.n_expert + (uint64_t) e;
+            const bool use_d1 = pick_decode_stripe_drive(g, l, e);
             const uint64_t align_offs = use_d1
-                    ? (g.decode_stripe_data_offset + rec_idx * g.decode_stripe_record_stride)
-                    : (g.epack_data_offset + rec_idx * g.epack_record_stride);
-            const uint32_t read_len = use_d1 ? g.decode_stripe_read_len : g.epack_read_len;
+                    ? (l.decode_stripe_layer_offset + (uint64_t) e * l.decode_stripe_record_stride)
+                    : (l.epack_layer_offset + (uint64_t) e * l.epack_record_stride);
+            const uint32_t read_len = use_d1 ? l.decode_stripe_read_len : l.epack_read_len;
             const uint16_t fidx = use_d1 ? 0 : g.epack_file_idx;
             llama_nvme_uring & ring = use_d1 ? decode_stripe_ring : nvme_ring;
             uint8_t * dst = g.ram_base_aligned + (size_t) rs * g.epack_slot_stride;
@@ -724,16 +778,17 @@ struct llama_moe_cache::impl {
             const uint16_t mid = nvme_meta_free.back();
             nvme_meta_free.pop_back();
             nvme_req_meta & m = nvme_meta_pool[mid];
-            m.active     = true;
-            m.group_idx  = ig;
-            m.ram_slot   = rs;
-            m.part_idx   = 0;
-            m.file_idx   = fidx;
-            m.drive      = use_d1 ? 1 : 0;
-            m.head_pad   = 0;
-            m.align_offs = align_offs;
-            m.align_len  = read_len;
-            m.valid_len  = read_len;
+            m.active      = true;
+            m.group_idx   = ig;
+            m.layer_owner = l.owner;
+            m.ram_slot    = rs;
+            m.part_idx    = 0;
+            m.file_idx    = fidx;
+            m.drive       = use_d1 ? 1 : 0;
+            m.head_pad    = 0;
+            m.align_offs  = align_offs;
+            m.align_len   = read_len;
+            m.valid_len   = read_len;
             if (!ring.enqueue_read(fidx, align_offs, dst, read_len, (uint64_t) mid)) {
                 m.active = false;
                 nvme_meta_free.push_back(mid);
@@ -759,7 +814,7 @@ struct llama_moe_cache::impl {
             const uint32_t valid_len = (uint32_t) loc.stride;
             const uint32_t align_len = (uint32_t) (((size_t) head_pad + (size_t) valid_len + 4095u) & ~size_t(4095));
             g.ram_head_pad[(size_t) rs * n_parts + ip] = head_pad;
-            uint8_t * dst = nvme_ram_slot_ptr(g, rs, ip);
+            uint8_t * dst = nvme_ram_slot_ptr(g, l, rs, ip);
 
             if (nvme_meta_free.empty()) {
                 const size_t old_n = nvme_meta_pool.size();
@@ -772,16 +827,17 @@ struct llama_moe_cache::impl {
             const uint16_t mid = nvme_meta_free.back();
             nvme_meta_free.pop_back();
             nvme_req_meta & m = nvme_meta_pool[mid];
-            m.active     = true;
-            m.group_idx  = ig;
-            m.ram_slot   = rs;
-            m.part_idx   = (uint16_t) ip;
-            m.file_idx   = loc.file_idx;
-            m.drive      = 0;
-            m.head_pad   = head_pad;
-            m.align_offs = align_offs;
-            m.align_len  = align_len;
-            m.valid_len  = valid_len;
+            m.active      = true;
+            m.group_idx   = ig;
+            m.layer_owner = l.owner;
+            m.ram_slot    = rs;
+            m.part_idx    = (uint16_t) ip;
+            m.file_idx    = loc.file_idx;
+            m.drive       = 0;
+            m.head_pad    = head_pad;
+            m.align_offs  = align_offs;
+            m.align_len   = align_len;
+            m.valid_len   = valid_len;
 
             if (!nvme_ring.enqueue_read(loc.file_idx, align_offs, dst, align_len, (uint64_t) mid)) {
                 m.active = false;
@@ -803,10 +859,11 @@ struct llama_moe_cache::impl {
             nvme_meta_free.push_back(mid);
 
             group & mg = groups[(size_t) m.group_idx];
+            const layer & ml = layers[(size_t) m.layer_owner];
             if (cqe.res < (int32_t) ((size_t) m.head_pad + (size_t) m.valid_len)) {
                 uint8_t * dst = mg.epack_enabled
                         ? (mg.ram_base_aligned + (size_t) m.ram_slot * mg.epack_slot_stride)
-                        : nvme_ram_slot_ptr(mg, m.ram_slot, m.part_idx);
+                        : nvme_ram_slot_ptr(mg, ml, m.ram_slot, m.part_idx);
                 if (!src_ring.pread_exact(m.file_idx, m.align_offs, dst, m.align_len,
                         (size_t) m.head_pad + (size_t) m.valid_len)) {
                     GGML_ABORT("jt_nvme: read failure (cqe=%d drive=%u) at file=%u offs=%llu len=%u",
@@ -824,19 +881,20 @@ struct llama_moe_cache::impl {
                 mg.ram_slot_h2d_gen[(size_t) m.ram_slot] = nvme_layer_gen;
                 for (size_t ip = 0; ip < mg.banks.size(); ++ip) {
                     ggml_tensor * bank = mg.banks[ip];
-                    const size_t expert_size = bank->nb[2];
-                    const uint8_t * src_ptr = nvme_ram_expert_ptr(mg, m.ram_slot, ip);
+                    const size_t copy_bytes = ml.experts[ip]->nb[2];
+                    const size_t bank_off = (size_t) vs * mg.bank_part_stride[ip];
+                    const uint8_t * src_ptr = nvme_ram_expert_ptr(mg, ml, m.ram_slot, ip);
 #ifdef GGML_USE_CUDA
                     if (use_copy_stream) {
                         ggml_backend_cuda_set_tensor_async_copy(backend, bank, src_ptr,
-                                (size_t) vs * expert_size, expert_size);
+                                bank_off, copy_bytes);
                     } else
 #endif
                     {
                         ggml_backend_tensor_set_async(backend, bank, src_ptr,
-                                (size_t) vs * expert_size, expert_size);
+                                bank_off, copy_bytes);
                     }
-                    out_uploaded_bytes += expert_size;
+                    out_uploaded_bytes += copy_bytes;
                 }
                 ++out_uploaded_experts;
             }
@@ -907,13 +965,12 @@ struct llama_moe_cache::impl {
             if (l.owner != il) continue;
             const int32_t pin_base = g.ram_pin_base[(size_t) il];
             if (pin_base < 0) continue;
-            if (g.epack_enabled) {
+            if (g.epack_enabled && l.epack_enabled) {
                 for (int32_t e = 0; e < ne_g; ++e) {
                     const int32_t rs = pin_base + e;
-                    const uint64_t align_offs = g.epack_data_offset +
-                            ((uint64_t) il * (uint64_t) ne_g + (uint64_t) e) * g.epack_record_stride;
+                    const uint64_t align_offs = l.epack_layer_offset + (uint64_t) e * l.epack_record_stride;
                     uint8_t * dst = g.ram_base_aligned + (size_t) rs * g.epack_slot_stride;
-                    ops.push_back({ g.epack_file_idx, align_offs, dst, g.epack_read_len, g.epack_read_len });
+                    ops.push_back({ g.epack_file_idx, align_offs, dst, l.epack_read_len, l.epack_read_len });
                 }
             } else {
                 for (size_t ip = 0; ip < l.nvme_locs.size(); ++ip) {
@@ -926,7 +983,7 @@ struct llama_moe_cache::impl {
                         const uint32_t valid_len = (uint32_t) loc.stride;
                         const uint32_t align_len = (uint32_t) (((size_t) head_pad + (size_t) valid_len + 4095u) & ~size_t(4095));
                         g.ram_head_pad[(size_t) rs * n_parts + ip] = head_pad;
-                        uint8_t * dst = nvme_ram_slot_ptr(g, rs, ip);
+                        uint8_t * dst = nvme_ram_slot_ptr(g, l, rs, ip);
                         ops.push_back({ loc.file_idx, align_offs, dst, align_len, (uint32_t) ((size_t) head_pad + (size_t) valid_len) });
                     }
                 }
@@ -981,6 +1038,7 @@ struct llama_moe_cache::impl {
     std::vector<layer> layers;
     std::unordered_map<const ggml_tensor *, binding> bindings;
     std::unordered_map<const ggml_tensor *, int32_t> layer_of;
+    std::unordered_map<const ggml_tensor *, std::pair<int32_t, int32_t>> tile_of;
     std::unordered_map<const ggml_tensor *, int32_t> share_map_of;
     std::vector<int32_t> ids;
     std::vector<llama_moe_cache_policy_detail::state::fill> fills;
@@ -1076,6 +1134,12 @@ struct llama_moe_cache::impl {
         if (const char * env_pmt = std::getenv("JT_PREFILL_STREAM_MIN_TOKENS")) {
             prefill_stream_min_tokens = std::atoi(env_pmt);
         }
+        if (const char * env_pte = std::getenv("JT_PREFILL_TILE_EXPERTS")) {
+            prefill_tile_experts_cfg = std::max(0, std::atoi(env_pte));
+        }
+        if (const char * env_umq = std::getenv("JT_UNIFIED_MIXED_QUANT")) {
+            unified_mixed_quant = std::atoi(env_umq) != 0;
+        }
         if (const char * env_pc = std::getenv("JT_PREFILL_CHUNK")) {
             int c = std::atoi(env_pc);
             prefill_chunk = (c <= 0) ? 0 : std::max(64, (c / 64) * 64);
@@ -1118,6 +1182,12 @@ struct llama_moe_cache::impl {
         }
         if (const char * env_rrb = std::getenv("JT_CACHE_ROUTER_RAM_BIAS")) {
             cache_router_ram_bias = std::strtof(env_rrb, nullptr);
+        }
+        if (const char * env_gr = std::getenv("JT_GATE_RENORM")) {
+            gate_renorm_gamma = std::clamp<float>(std::strtof(env_gr, nullptr), 0.0f, 1.0f);
+        }
+        if (const char * env_grm = std::getenv("JT_GATE_RENORM_MAX")) {
+            gate_renorm_max = std::clamp<float>(std::strtof(env_grm, nullptr), 1.0f, 16.0f);
         }
         cache_router_bias_enabled = (cache_router_bias > 0.0f || cache_router_ram_bias > 0.0f);
         if (cache_router_bias_enabled) {
@@ -1229,12 +1299,17 @@ struct llama_moe_cache::impl {
             if (it_dev == devices.end()) continue;
             const int32_t id = (int32_t) (it_dev - devices.begin());
             it_dev->model_device = model_device;
-            auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) { return g.device == id && same_layout(g.ref, experts); });
+            auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) {
+                if (g.device != id) return false;
+                return unified_mixed_quant ? same_shape_quant(g.ref, experts) : same_layout(g.ref, experts);
+            });
             if (it == groups.end()) {
                 groups.emplace_back();
                 it = groups.end() - 1;
                 it->device = id;
                 it->ref = experts;
+            } else if (!same_layout(it->ref, experts)) {
+                it->mixed_quant = true;
             }
             // A looped layer shares the cache entries of the matching earlier layer.
             int32_t owner = (int32_t) il;
@@ -1292,13 +1367,31 @@ struct llama_moe_cache::impl {
             for (device & d : devices) if (d.host_bytes) d.split = 1.0;
             split_sum = std::count_if(devices.begin(), devices.end(), [](const device & d) { return d.host_bytes != 0; });
         }
+        for (group & g : groups) {
+            const size_t n_parts = g.ref.size();
+            g.bank_part_stride.assign(n_parts, 0);
+            for (int32_t il : g.layers) {
+                const auto exps = experts_of(model.layers[il]);
+                for (size_t ip = 0; ip < n_parts; ++ip) {
+                    if (exps[ip]->nb[2] > g.bank_part_stride[ip]) {
+                        g.bank_part_stride[ip] = exps[ip]->nb[2];
+                    }
+                }
+            }
+            if (g.mixed_quant) {
+                for (size_t ip = 0; ip < n_parts; ++ip) {
+                    g.bank_part_stride[ip] = (g.bank_part_stride[ip] + 255u) & ~size_t(255);
+                }
+            }
+        }
         auto alloc_size = [&](const group & g, int32_t slots, int32_t zeros) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.device].buft);
             size_t total = 0;
-            for (const ggml_tensor * t : g.ref) {
+            for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                const size_t part_stride = g.bank_part_stride[ip];
                 const size_t rows = (size_t) slots + (size_t) zeros + 1;
-                if (rows > SIZE_MAX / t->nb[2]) return SIZE_MAX;
-                const size_t bytes = t->nb[2] * rows;
+                if (rows > SIZE_MAX / part_stride) return SIZE_MAX;
+                const size_t bytes = part_stride * rows;
                 if (bytes > SIZE_MAX - alignment) return SIZE_MAX;
                 const size_t padded = GGML_PAD(bytes, alignment);
                 if (padded > SIZE_MAX - total) return SIZE_MAX;
@@ -1392,9 +1485,52 @@ struct llama_moe_cache::impl {
             total_cached_layers += (int32_t) g.layers.size();
             g.cache.init((int32_t) layers.size(), n_expert, g.n_slots,
                     policy == LLAMA_MOE_CACHE_POLICY_CLASSLRU ? llama_moe_cache_policy_detail::kind::classlru : llama_moe_cache_policy_detail::kind::lru);
+            // determine streaming prefill eligibility and tile size before sizing ggml metadata contexts
+            const bool types_stream_ok = std::all_of(g.ref.begin(), g.ref.end(), [](const ggml_tensor * t) {
+                return t->type != GGML_TYPE_NVFP4_KS && t->type != GGML_TYPE_F8_E4M3_KS && t->type != GGML_TYPE_F8_E4M3_B128;
+            });
+            const bool base_stream_ok = prefill_stream_enabled && !g.cpu_share_enabled &&
+                    n_expert > 0 && types_stream_ok && model.nt_exact_map.empty()
+#ifdef GGML_USE_CUDA
+                    && d.backend != nullptr && ggml_backend_is_cuda(d.backend)
+#else
+                    && false
+#endif
+                    ;
+            if (base_stream_ok) {
+                int32_t tile_e = 0;
+                if (prefill_tile_experts_cfg > 0) {
+                    tile_e = std::clamp<int32_t>(prefill_tile_experts_cfg, 16, n_expert);
+                    if (g.n_slots < tile_e) tile_e = g.n_slots;
+                } else if (g.n_slots >= 2 * n_expert) {
+                    tile_e = n_expert;
+                } else {
+                    static constexpr int32_t k_tiles[] = { 2, 3, 4, 6, 8 };
+                    for (int32_t nt : k_tiles) {
+                        const int32_t cand = (n_expert + nt - 1) / nt;
+                        if (cand >= 16 && 2 * cand <= g.n_slots) {
+                            tile_e = cand;
+                            break;
+                        }
+                    }
+                    if (tile_e == 0 && g.n_slots >= 16) {
+                        tile_e = std::min<int32_t>(n_expert, g.n_slots);
+                    }
+                }
+                if (tile_e >= 16 && g.n_slots >= tile_e) {
+                    g.stream_eligible       = true;
+                    g.stream_tile_experts   = tile_e;
+                    g.stream_n_tiles        = (n_expert + tile_e - 1) / tile_e;
+                    g.stream_double_buf     = (g.n_slots >= 2 * tile_e);
+                    g.stream_reserved_slots = g.stream_double_buf ? (2 * tile_e) : tile_e;
+                    g.stream_warm_slots     = g.n_slots - g.stream_reserved_slots;
+                }
+            }
             const size_t n_cols_parts = std::count_if(g.ref.begin(), g.ref.end(), [&](const ggml_tensor * t) { return is_nt_cols_view(t); });
-            device_tensor_counts[g.device] += g.ref.size() * (3 + g.n_owners) + n_cols_parts * g.n_owners + (cache_router_bias_enabled ? (size_t) g.n_owners : 0u);
-            host_layer_count += g.layers.size() * (g.cpu_share_enabled ? 5 : 1);
+            device_tensor_counts[g.device] += g.ref.size() * (1 + (size_t) g.n_owners * (g.stream_eligible ? 3u : 1u)) +
+                    n_cols_parts * g.n_owners + (cache_router_bias_enabled ? (size_t) g.n_owners : 0u);
+            host_layer_count += g.layers.size() * (g.cpu_share_enabled ? 5u : 1u) +
+                    ((g.stream_eligible && g.stream_n_tiles > 1) ? g.layers.size() * (size_t) g.stream_n_tiles : 0u);
         }
         if (host_layer_count == 0) throw std::runtime_error("MoE cache budget is too small to hold one token");
 
@@ -1404,6 +1540,24 @@ struct llama_moe_cache::impl {
             if (!ctx) throw std::runtime_error("failed to create MoE cache tensor metadata");
             return ctx;
         };
+        auto make_typed_bank_view_3d = [](ggml_context * ctx, ggml_tensor * bank, const ggml_tensor * tmpl,
+                int64_t ne2, size_t nb2, size_t byte_offset) {
+            if (bank->type == tmpl->type) {
+                return ggml_view_3d(ctx, bank, tmpl->ne[0], tmpl->ne[1], ne2, tmpl->nb[1], nb2, byte_offset);
+            }
+            GGML_ASSERT(byte_offset + (size_t) ne2 * nb2 <= ggml_nbytes(bank));
+            ggml_tensor * v = ggml_view_1d(ctx, bank, 1, byte_offset);
+            v->type  = tmpl->type;
+            v->ne[0] = tmpl->ne[0];
+            v->ne[1] = tmpl->ne[1];
+            v->ne[2] = ne2;
+            v->ne[3] = 1;
+            v->nb[0] = ggml_type_size(tmpl->type);
+            v->nb[1] = tmpl->nb[1];
+            v->nb[2] = nb2;
+            v->nb[3] = nb2 * (size_t) ne2;
+            return v;
+        };
         for (size_t id = 0; id < devices.size(); ++id) if (device_tensor_counts[id]) devices[id].ctx = make_ctx(device_tensor_counts[id]);
         ctx_host = make_ctx(host_layer_count);
         const auto buft_host = ggml_backend_cpu_buffer_type();
@@ -1412,42 +1566,20 @@ struct llama_moe_cache::impl {
         for (group & g : groups) {
             if (g.n_slots == 0) continue;
             auto & d = devices[g.device];
-            for (ggml_tensor * t : g.ref) {
-                ggml_tensor * bank = ggml_new_tensor_3d(d.ctx.get(), t->type, t->ne[0], t->ne[1],
-                        g.n_slots + g.zero_slots + 1);
-                if (bank->nb[2] != t->nb[2]) throw std::runtime_error("MoE cache expert layout is not contiguous by expert");
+            for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                ggml_tensor * t = g.ref[ip];
+                ggml_tensor * bank = nullptr;
+                if (g.mixed_quant) {
+                    bank = ggml_new_tensor_2d(d.ctx.get(), GGML_TYPE_I8,
+                            (int64_t) g.bank_part_stride[ip],
+                            (int64_t) (g.n_slots + g.zero_slots + 1));
+                } else {
+                    bank = ggml_new_tensor_3d(d.ctx.get(), t->type, t->ne[0], t->ne[1],
+                            g.n_slots + g.zero_slots + 1);
+                    if (bank->nb[2] != t->nb[2]) throw std::runtime_error("MoE cache expert layout is not contiguous by expert");
+                }
                 ggml_format_name(bank, "moe_cache.%s", t->name);
                 g.banks.push_back(bank);
-            }
-            // alias streaming bank views into g.banks ([0..E-1] and [E..2E-1] when double-buffered) so prefill needs 0 extra VRAM
-            const int32_t ne_stream = (int32_t) g.ref[0]->ne[2];
-            const bool types_stream_ok = std::all_of(g.banks.begin(), g.banks.end(), [](const ggml_tensor * b) {
-                return b->type != GGML_TYPE_NVFP4_KS && b->type != GGML_TYPE_F8_E4M3_KS && b->type != GGML_TYPE_F8_E4M3_B128;
-            });
-            g.stream_eligible = prefill_stream_enabled && !g.cpu_share_enabled &&
-                    g.n_slots >= ne_stream && ne_stream > 0 && types_stream_ok &&
-                    model.nt_exact_map.empty()
-#ifdef GGML_USE_CUDA
-                    && d.backend != nullptr && ggml_backend_is_cuda(d.backend)
-#else
-                    && false
-#endif
-                    ;
-            if (g.stream_eligible) {
-                g.stream_double_buf = (g.n_slots >= 2 * ne_stream);
-                g.stream_reserved_slots = g.stream_double_buf ? (2 * ne_stream) : ne_stream;
-                g.stream_warm_slots = g.n_slots - g.stream_reserved_slots;
-                for (int b = 0; b < 2; ++b) {
-                    const size_t slot_off = (b == 1 && g.stream_double_buf) ? (size_t) ne_stream : 0u;
-                    g.stream_views[b].reserve(g.banks.size());
-                    for (size_t ip = 0; ip < g.banks.size(); ++ip) {
-                        ggml_tensor * bank = g.banks[ip];
-                        ggml_tensor * sv = ggml_view_3d(d.ctx.get(), bank, bank->ne[0], bank->ne[1],
-                                ne_stream, bank->nb[1], bank->nb[2], slot_off * bank->nb[2]);
-                        ggml_format_name(sv, "moe_stream%d.%s", b, bank->name);
-                        g.stream_views[b].push_back(sv);
-                    }
-                }
             }
             for (size_t gi = 0; gi < g.layers.size(); ++gi) {
                 const int32_t il = g.layers[gi];
@@ -1457,30 +1589,47 @@ struct llama_moe_cache::impl {
                 l.next_stream_il = (gi + 1 < g.layers.size()) ? g.layers[gi + 1] : -1;
                 l.experts = experts_of(model.layers[il]);
                 if (l.owner != il) {
-                    // Owner comes first in g.layers; reuse its cached views.
+                    // Owner comes first in g.layers; reuse its cached and streaming views.
                     const layer & o = layers[l.owner];
                     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                         auto it_binding = bindings.find(o.experts[ip]);
                         GGML_ASSERT(it_binding != bindings.end());
                         bindings[l.experts[ip]] = it_binding->second;
                     }
+                    l.stream_views[0] = o.stream_views[0];
+                    l.stream_views[1] = o.stream_views[1];
                     l.router_bias = o.router_bias;
                 } else {
                     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                         ggml_tensor * bank = g.banks[ip];
-                        ggml_tensor * cached = ggml_view_3d(d.ctx.get(), bank, bank->ne[0], bank->ne[1],
-                                g.n_slots + g.zero_slots,
-                                bank->nb[1], bank->nb[2], 0);
+                        ggml_tensor * orig = l.experts[ip];
+                        ggml_tensor * cached = make_typed_bank_view_3d(d.ctx.get(), bank, orig,
+                                g.n_slots + g.zero_slots, g.bank_part_stride[ip], 0);
                         if (cached->type == GGML_TYPE_NVFP4_KS || cached->type == GGML_TYPE_F8_E4M3_KS || cached->type == GGML_TYPE_F8_E4M3_B128) {
-                            ggml_set_input_scale(cached, ggml_get_input_scale(l.experts[ip]));
+                            ggml_set_input_scale(cached, ggml_get_input_scale(orig));
                         }
-                        ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
-                        bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
-                        if (is_nt_cols_view(l.experts[ip])) {
+                        ggml_format_name(cached, "moe_cache.%s", orig->name);
+                        bindings[orig] = { il, (int32_t) ip, cached };
+                        if (is_nt_cols_view(orig)) {
                             ggml_tensor * cached_2d = ggml_view_2d(d.ctx.get(), bank, bank->ne[0], g.n_slots + g.zero_slots,
-                                    bank->nb[2], 0);
-                            ggml_format_name(cached_2d, "moe_cache.%s", l.experts[ip]->name);
-                            bindings[l.experts[ip]->view_src] = { il, (int32_t) ip, cached_2d };
+                                    g.bank_part_stride[ip], 0);
+                            ggml_format_name(cached_2d, "moe_cache.%s", orig->name);
+                            bindings[orig->view_src] = { il, (int32_t) ip, cached_2d };
+                        }
+                    }
+                    if (g.stream_eligible) {
+                        // per-layer streaming views tightly packed at orig->nb[2] inside bank 0 / bank 1
+                        for (int b = 0; b < 2; ++b) {
+                            const size_t slot_off = (b == 1 && g.stream_double_buf) ? (size_t) g.stream_tile_experts : 0u;
+                            l.stream_views[b].reserve(l.experts.size());
+                            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                                ggml_tensor * bank = g.banks[ip];
+                                ggml_tensor * orig = l.experts[ip];
+                                ggml_tensor * sv = make_typed_bank_view_3d(d.ctx.get(), bank, orig,
+                                        g.stream_tile_experts, orig->nb[2], slot_off * g.bank_part_stride[ip]);
+                                ggml_format_name(sv, "moe_stream%d.%s", b, orig->name);
+                                l.stream_views[b].push_back(sv);
+                            }
                         }
                     }
                     if (cache_router_bias_enabled && il >= 0 && (size_t) il < cache_router_layer_mask.size() && cache_router_layer_mask[(size_t) il]) {
@@ -1498,6 +1647,23 @@ struct llama_moe_cache::impl {
                 }
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
                 layer_of[l.slot_map] = il;
+                if (g.stream_eligible && g.stream_n_tiles > 1) {
+                    l.tile_slot_maps.resize((size_t) g.stream_n_tiles, nullptr);
+                    for (int32_t ti = 0; ti < g.stream_n_tiles; ++ti) {
+                        ggml_tensor * tm = nullptr;
+                        if (l.owner != il) {
+                            ggml_tensor * owner_tm = layers[l.owner].tile_slot_maps[(size_t) ti];
+                            tm = ggml_view_2d(ctx_host.get(), owner_tm, owner_tm->ne[0], owner_tm->ne[1],
+                                    owner_tm->nb[1], 0);
+                        } else {
+                            tm = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                            buf_host_size += GGML_PAD(ggml_nbytes(tm), alignment_host);
+                        }
+                        ggml_format_name(tm, "moe_cache.tile_map-%d-%d", il, ti);
+                        l.tile_slot_maps[(size_t) ti] = tm;
+                        tile_of[tm] = { il, ti };
+                    }
+                }
                 if (g.cpu_share_enabled) {
                     l.gpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     l.cpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
@@ -1592,7 +1758,7 @@ struct llama_moe_cache::impl {
                 }
             }
             if (total_nvme_host_bytes > 0) {
-                struct epack_header {
+                struct epack_header_v1 {
                     char     magic[8];
                     uint32_t version;
                     uint32_t n_layers;
@@ -1604,26 +1770,132 @@ struct llama_moe_cache::impl {
                     uint64_t part_sizes[4];
                     uint64_t part_offs[4];
                 };
-                epack_header ep_hdr = {};
+                struct epack_header_v2 {
+                    char     magic[8];
+                    uint32_t version;
+                    uint32_t n_layers;
+                    uint32_t n_expert;
+                    uint32_t max_parts;
+                    uint64_t table_offset;
+                    uint64_t data_offset;
+                    uint64_t max_read_len;
+                    uint64_t max_record_stride;
+                };
+                struct epack_layer_desc_v2 {
+                    uint32_t n_parts;
+                    uint32_t read_len;
+                    uint64_t layer_offset;
+                    uint64_t record_stride;
+                    uint64_t part_sizes[4];
+                    uint64_t part_offs[4];
+                };
+                static_assert(sizeof(epack_layer_desc_v2) == 88, "epack_layer_desc_v2 size mismatch");
+                struct parsed_epack_layer {
+                    uint32_t n_parts = 0;
+                    uint32_t read_len = 0;
+                    uint64_t layer_offset = 0;
+                    uint64_t record_stride = 0;
+                    uint64_t part_sizes[4] = {};
+                    uint64_t part_offs[4] = {};
+                };
+                struct parsed_epack {
+                    bool     valid = false;
+                    uint32_t version = 0;
+                    uint32_t n_layers = 0;
+                    uint32_t n_expert = 0;
+                    uint32_t max_parts = 0;
+                    uint64_t max_read_len = 0;
+                    std::vector<parsed_epack_layer> layers;
+                };
+                auto load_epack_file = [](const char * path, parsed_epack & out) -> bool {
+                    out = {};
+                    FILE * fp = std::fopen(path, "rb");
+                    if (!fp) return false;
+                    char magic[8] = {};
+                    const bool read_magic = (std::fread(magic, 8, 1, fp) == 1);
+                    std::fseek(fp, 0, SEEK_SET);
+                    if (read_magic && std::memcmp(magic, "JTEPK001", 8) == 0) {
+                        epack_header_v1 h = {};
+                        if (std::fread(&h, sizeof(h), 1, fp) == 1 &&
+                                h.version == 1 && h.n_parts > 0 && h.n_parts <= 4 &&
+                                h.n_layers > 0 && h.n_expert > 0 &&
+                                (h.data_offset & 4095u) == 0 && (h.record_stride & 4095u) == 0 &&
+                                (h.read_len & 4095u) == 0 && h.read_len <= h.record_stride) {
+                            out.valid        = true;
+                            out.version      = 1;
+                            out.n_layers     = h.n_layers;
+                            out.n_expert     = h.n_expert;
+                            out.max_parts    = h.n_parts;
+                            out.max_read_len = h.read_len;
+                            out.layers.resize(h.n_layers);
+                            for (uint32_t il = 0; il < h.n_layers; ++il) {
+                                auto & d = out.layers[il];
+                                d.n_parts       = h.n_parts;
+                                d.read_len      = (uint32_t) h.read_len;
+                                d.layer_offset  = h.data_offset + (uint64_t) il * (uint64_t) h.n_expert * h.record_stride;
+                                d.record_stride = h.record_stride;
+                                for (size_t ip = 0; ip < 4; ++ip) {
+                                    d.part_sizes[ip] = h.part_sizes[ip];
+                                    d.part_offs[ip]  = h.part_offs[ip];
+                                }
+                            }
+                        }
+                    } else if (read_magic && std::memcmp(magic, "JTEPK002", 8) == 0) {
+                        epack_header_v2 h = {};
+                        if (std::fread(&h, sizeof(h), 1, fp) == 1 &&
+                                h.version == 2 && h.max_parts > 0 && h.max_parts <= 4 &&
+                                h.n_layers > 0 && h.n_expert > 0 &&
+                                (h.table_offset & 4095u) == 0 && (h.data_offset & 4095u) == 0 &&
+                                (h.max_read_len & 4095u) == 0) {
+                            std::vector<epack_layer_desc_v2> raw(h.n_layers);
+                            if (std::fseek(fp, (long) h.table_offset, SEEK_SET) == 0 &&
+                                    std::fread(raw.data(), sizeof(epack_layer_desc_v2), h.n_layers, fp) == h.n_layers) {
+                                bool ok = true;
+                                out.layers.resize(h.n_layers);
+                                for (uint32_t il = 0; il < h.n_layers; ++il) {
+                                    const auto & r = raw[il];
+                                    if (r.n_parts == 0) continue;
+                                    if (r.n_parts > 4 || (r.layer_offset & 4095u) != 0 ||
+                                            (r.record_stride & 4095u) != 0 || (r.read_len & 4095u) != 0 ||
+                                            r.read_len > r.record_stride) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    auto & d = out.layers[il];
+                                    d.n_parts       = r.n_parts;
+                                    d.read_len      = r.read_len;
+                                    d.layer_offset  = r.layer_offset;
+                                    d.record_stride = r.record_stride;
+                                    for (size_t ip = 0; ip < 4; ++ip) {
+                                        d.part_sizes[ip] = r.part_sizes[ip];
+                                        d.part_offs[ip]  = r.part_offs[ip];
+                                    }
+                                }
+                                if (ok) {
+                                    out.valid        = true;
+                                    out.version      = 2;
+                                    out.n_layers     = h.n_layers;
+                                    out.n_expert     = h.n_expert;
+                                    out.max_parts    = h.max_parts;
+                                    out.max_read_len = h.max_read_len;
+                                }
+                            }
+                        }
+                    }
+                    std::fclose(fp);
+                    return out.valid;
+                };
+                parsed_epack ep_parsed;
                 bool have_epack = false;
                 uint16_t ep_file_idx = 0;
                 std::vector<std::string> nvme_paths = model.nvme_file_paths;
                 if (const char * env_ep = std::getenv("JT_NVME_EPACK"); env_ep && *env_ep) {
-                    if (FILE * fp = std::fopen(env_ep, "rb")) {
-                        if (std::fread(&ep_hdr, sizeof(ep_hdr), 1, fp) == 1 &&
-                                std::memcmp(ep_hdr.magic, "JTEPK001", 8) == 0 &&
-                                ep_hdr.version == 1 && ep_hdr.n_parts > 0 && ep_hdr.n_parts <= 4 &&
-                                (ep_hdr.data_offset & 4095u) == 0 && (ep_hdr.record_stride & 4095u) == 0 &&
-                                (ep_hdr.read_len & 4095u) == 0 && ep_hdr.read_len <= ep_hdr.record_stride) {
-                            ep_file_idx = (uint16_t) nvme_paths.size();
-                            nvme_paths.emplace_back(env_ep);
-                            have_epack = true;
-                        } else {
-                            LLAMA_LOG_WARN("jt_nvme: invalid JT_NVME_EPACK header in %s (ignoring)\n", env_ep);
-                        }
-                        std::fclose(fp);
+                    if (load_epack_file(env_ep, ep_parsed)) {
+                        ep_file_idx = (uint16_t) nvme_paths.size();
+                        nvme_paths.emplace_back(env_ep);
+                        have_epack = true;
                     } else {
-                        LLAMA_LOG_WARN("jt_nvme: cannot open JT_NVME_EPACK=%s (falling back to GGUF)\n", env_ep);
+                        LLAMA_LOG_WARN("jt_nvme: invalid or unreadable JT_NVME_EPACK=%s (falling back to GGUF)\n", env_ep);
                     }
                 }
                 if (!nvme_ring.init(nvme_paths, 256, true)) {
@@ -1682,33 +1954,24 @@ struct llama_moe_cache::impl {
                         }
                     }
                 }
-                epack_header dec_ep_hdr = {};
+                parsed_epack dec_ep_parsed;
                 bool have_dec_epack = false;
                 std::string dec_ep_path;
                 if (have_epack) {
                     if (const char * env_dse = std::getenv("JT_NVME_DECODE_STRIPE_EPACK"); env_dse && *env_dse) {
-                        if (FILE * dfp = std::fopen(env_dse, "rb")) {
-                            if (std::fread(&dec_ep_hdr, sizeof(dec_ep_hdr), 1, dfp) == 1 &&
-                                    std::memcmp(dec_ep_hdr.magic, "JTEPK001", 8) == 0 &&
-                                    dec_ep_hdr.version == 1 && dec_ep_hdr.n_parts > 0 && dec_ep_hdr.n_parts <= 4 &&
-                                    (dec_ep_hdr.data_offset & 4095u) == 0 && (dec_ep_hdr.record_stride & 4095u) == 0 &&
-                                    (dec_ep_hdr.read_len & 4095u) == 0 && dec_ep_hdr.read_len <= dec_ep_hdr.record_stride) {
-                                if (decode_stripe_ring.init({ std::string(env_dse) }, 256, true)) {
-                                    if (nvme_uring_fixed) {
-                                        decode_stripe_was_fixed_fd = decode_stripe_ring.register_files();
-                                    }
-                                    decode_stripe_cqe_buf.reserve(128);
-                                    have_dec_epack = true;
-                                    dec_ep_path = env_dse;
-                                } else {
-                                    LLAMA_LOG_WARN("jt_nvme_decode_stripe: failed to init secondary io_uring for %s (continuing single-drive)\n", env_dse);
+                        if (load_epack_file(env_dse, dec_ep_parsed)) {
+                            if (decode_stripe_ring.init({ std::string(env_dse) }, 256, true)) {
+                                if (nvme_uring_fixed) {
+                                    decode_stripe_was_fixed_fd = decode_stripe_ring.register_files();
                                 }
+                                decode_stripe_cqe_buf.reserve(128);
+                                have_dec_epack = true;
+                                dec_ep_path = env_dse;
                             } else {
-                                LLAMA_LOG_WARN("jt_nvme_decode_stripe: invalid JTEPK001 header in %s (ignoring)\n", env_dse);
+                                LLAMA_LOG_WARN("jt_nvme_decode_stripe: failed to init secondary io_uring for %s (continuing single-drive)\n", env_dse);
                             }
-                            std::fclose(dfp);
                         } else {
-                            LLAMA_LOG_WARN("jt_nvme_decode_stripe: cannot open JT_NVME_DECODE_STRIPE_EPACK=%s (continuing single-drive)\n", env_dse);
+                            LLAMA_LOG_WARN("jt_nvme_decode_stripe: invalid or unreadable header in %s (ignoring)\n", env_dse);
                         }
                     }
                 }
@@ -1748,59 +2011,93 @@ struct llama_moe_cache::impl {
                     const size_t n_parts = g.banks.size();
                     const int32_t ne_g = (int32_t) g.ref[0]->ne[2];
                     bool use_ep = false;
-                    if (have_epack && (uint32_t) layers.size() == ep_hdr.n_layers &&
-                            (uint32_t) ne_g == ep_hdr.n_expert && (uint32_t) n_parts == ep_hdr.n_parts) {
+                    uint64_t grp_max_read_len = 0;
+                    if (have_epack && (uint32_t) layers.size() == ep_parsed.n_layers &&
+                            (uint32_t) ne_g == ep_parsed.n_expert) {
                         use_ep = true;
                         for (int32_t il : g.layers) {
-                            if ((uint32_t) layers[(size_t) il].owner >= ep_hdr.n_layers) { use_ep = false; break; }
-                        }
-                        for (size_t ip = 0; ip < n_parts && use_ep; ++ip) {
-                            if (g.banks[ip]->nb[2] != ep_hdr.part_sizes[ip]) { use_ep = false; break; }
+                            const layer & ly = layers[(size_t) il];
+                            if ((uint32_t) ly.owner >= ep_parsed.n_layers) { use_ep = false; break; }
+                            const auto & desc = ep_parsed.layers[(size_t) ly.owner];
+                            if ((size_t) desc.n_parts != n_parts) { use_ep = false; break; }
+                            for (size_t ip = 0; ip < n_parts; ++ip) {
+                                if (ly.experts[ip]->nb[2] != desc.part_sizes[ip]) { use_ep = false; break; }
+                            }
+                            if (!use_ep) break;
+                            if (desc.read_len > grp_max_read_len) grp_max_read_len = desc.read_len;
                         }
                     }
                     g.ram_part_stride.resize(n_parts);
                     g.ram_part_offset.resize(n_parts);
                     size_t per_slot_bytes = 0;
                     if (use_ep) {
+                        const auto & ref_desc = ep_parsed.layers[(size_t) layers[(size_t) g.layers[0]].owner];
                         g.epack_enabled       = true;
                         g.epack_file_idx      = ep_file_idx;
-                        g.epack_data_offset   = ep_hdr.data_offset;
-                        g.epack_record_stride = ep_hdr.record_stride;
-                        g.epack_read_len      = (uint32_t) ep_hdr.read_len;
-                        g.epack_slot_stride   = (size_t) ((ep_hdr.read_len + 4095u) & ~4095u);
+                        g.epack_data_offset   = ref_desc.layer_offset;
+                        g.epack_record_stride = ref_desc.record_stride;
+                        g.epack_read_len      = (uint32_t) grp_max_read_len;
+                        g.epack_slot_stride   = (size_t) ((grp_max_read_len + 4095u) & ~4095u);
                         g.epack_part_offs.resize(n_parts);
                         for (size_t ip = 0; ip < n_parts; ++ip) {
-                            g.epack_part_offs[ip] = (size_t) ep_hdr.part_offs[ip];
+                            g.epack_part_offs[ip] = (size_t) ref_desc.part_offs[ip];
                             g.ram_part_stride[ip] = g.epack_slot_stride;
                             g.ram_part_offset[ip] = g.epack_part_offs[ip];
+                        }
+                        for (int32_t il : g.layers) {
+                            layer & ly = layers[(size_t) il];
+                            const auto & desc = ep_parsed.layers[(size_t) ly.owner];
+                            ly.epack_enabled       = true;
+                            ly.epack_layer_offset  = desc.layer_offset;
+                            ly.epack_record_stride = desc.record_stride;
+                            ly.epack_read_len      = desc.read_len;
+                            for (size_t ip = 0; ip < n_parts; ++ip) {
+                                ly.epack_part_offs[ip] = (size_t) desc.part_offs[ip];
+                            }
                         }
                         per_slot_bytes = g.epack_slot_stride;
                         nvme_was_epack = true;
                         if (have_dec_epack &&
-                                dec_ep_hdr.n_layers == ep_hdr.n_layers &&
-                                dec_ep_hdr.n_expert == ep_hdr.n_expert &&
-                                dec_ep_hdr.n_parts == ep_hdr.n_parts &&
-                                dec_ep_hdr.read_len <= g.epack_slot_stride) {
+                                dec_ep_parsed.n_layers == ep_parsed.n_layers &&
+                                dec_ep_parsed.n_expert == ep_parsed.n_expert) {
                             bool layout_match = true;
-                            for (size_t ip = 0; ip < n_parts; ++ip) {
-                                if (dec_ep_hdr.part_sizes[ip] != ep_hdr.part_sizes[ip] ||
-                                        dec_ep_hdr.part_offs[ip] != ep_hdr.part_offs[ip]) {
+                            for (int32_t il : g.layers) {
+                                const int32_t ow = layers[(size_t) il].owner;
+                                const auto & d0 = ep_parsed.layers[(size_t) ow];
+                                const auto & d1 = dec_ep_parsed.layers[(size_t) ow];
+                                if (d1.n_parts != d0.n_parts || d1.read_len > g.epack_slot_stride) {
                                     layout_match = false;
                                     break;
                                 }
+                                for (size_t ip = 0; ip < n_parts; ++ip) {
+                                    if (d1.part_sizes[ip] != d0.part_sizes[ip] || d1.part_offs[ip] != d0.part_offs[ip]) {
+                                        layout_match = false;
+                                        break;
+                                    }
+                                }
+                                if (!layout_match) break;
                             }
                             if (layout_match) {
+                                const auto & dec_ref = dec_ep_parsed.layers[(size_t) layers[(size_t) g.layers[0]].owner];
                                 g.decode_stripe_enabled       = true;
-                                g.decode_stripe_data_offset   = dec_ep_hdr.data_offset;
-                                g.decode_stripe_record_stride = dec_ep_hdr.record_stride;
-                                g.decode_stripe_read_len      = (uint32_t) dec_ep_hdr.read_len;
-                                decode_stripe_enabled         = true;
+                                g.decode_stripe_data_offset   = dec_ref.layer_offset;
+                                g.decode_stripe_record_stride = dec_ref.record_stride;
+                                g.decode_stripe_read_len      = dec_ref.read_len;
+                                for (int32_t il : g.layers) {
+                                    layer & ly = layers[(size_t) il];
+                                    const auto & d1 = dec_ep_parsed.layers[(size_t) ly.owner];
+                                    ly.decode_stripe_enabled       = true;
+                                    ly.decode_stripe_layer_offset  = d1.layer_offset;
+                                    ly.decode_stripe_record_stride = d1.record_stride;
+                                    ly.decode_stripe_read_len      = d1.read_len;
+                                }
+                                decode_stripe_enabled = true;
                             }
                         }
                     } else {
                         for (size_t ip = 0; ip < n_parts; ++ip) {
                             // extra 4k headroom for O_DIRECT head_pad alignment
-                            const size_t s = ((g.banks[ip]->nb[2] + 4096u + 4095u) & ~size_t(4095));
+                            const size_t s = ((g.bank_part_stride[ip] + 4096u + 4095u) & ~size_t(4095));
                             g.ram_part_stride[ip] = s;
                             per_slot_bytes += s;
                         }
@@ -1928,14 +2225,15 @@ struct llama_moe_cache::impl {
                             for (size_t ip = 0; ip < l0.experts.size(); ++ip) {
                                 const ggml_tensor * w = l0.experts[ip];
                                 ggml_tensor * bank = g.banks[ip];
-                                const size_t stride = w->nb[2];
+                                const size_t copy_len = w->nb[2];
+                                const size_t vram_stride = g.bank_part_stride[ip];
                                 for (int32_t e = 0; e < cnt; ++e) {
                                     const uint8_t * src_p = g.nvme_backed
-                                            ? nvme_ram_slot_ptr(g, e, ip)
-                                            : ((const uint8_t *) w->data + (size_t) e * stride);
+                                            ? nvme_ram_slot_ptr(g, l0, e, ip)
+                                            : ((const uint8_t *) w->data + (size_t) e * copy_len);
                                     ggml_backend_cuda_set_tensor_async_copy(d.backend, bank,
                                             src_p,
-                                            (size_t) e * stride, stride);
+                                            (size_t) e * vram_stride, copy_len);
                                 }
                             }
                             ggml_backend_cuda_copy_stream_synchronize(d.backend);
@@ -1982,10 +2280,11 @@ struct llama_moe_cache::impl {
         if (prefill_stream_enabled) {
             for (const group & g : groups) {
                 if (!g.stream_eligible) continue;
-                LLAMA_LOG_INFO("llama_moe_cache: jt_prefill_stream enabled=1 double_buf=%d bank_slots=%d warm_slots=%d min_t=%d chunk=%d seed_vram=%d seed_ram=%d nvme=%d fixed=%d gguf_slab=%d slab_mib=%d qd=%d\n",
-                        (int) g.stream_double_buf, g.stream_reserved_slots, g.stream_warm_slots,
+                LLAMA_LOG_INFO("llama_moe_cache: jt_prefill_stream enabled=1 double_buf=%d tiles=%d tile_exp=%d bank_slots=%d warm_slots=%d min_t=%d chunk=%d seed_vram=%d seed_ram=%d nvme=%d fixed=%d gguf_slab=%d slab_mib=%d qd=%d mixed=%d\n",
+                        (int) g.stream_double_buf, g.stream_n_tiles, g.stream_tile_experts, g.stream_reserved_slots, g.stream_warm_slots,
                         stream_min_tokens_for(g), prefill_chunk, prefill_seed_vram_cfg, prefill_seed_ram_cfg,
-                        (int) g.nvme_backed, (int) nvme_uring_fixed, (int) prefill_gguf_slab_enabled, prefill_slab_mib, prefill_qd);
+                        (int) g.nvme_backed, (int) nvme_uring_fixed, (int) prefill_gguf_slab_enabled, prefill_slab_mib, prefill_qd,
+                        (int) g.mixed_quant);
             }
         }
         if (cache_router_bias_enabled) {
@@ -2046,18 +2345,29 @@ struct llama_moe_cache::impl {
     }
 
     int32_t clamp_ubatch_tokens(int32_t n_tokens) const {
-        if (n_tokens <= max_batch || !prefill_stream_enabled) {
+        if (n_tokens <= 1) {
             return n_tokens;
         }
-        int32_t min_t = max_batch + 1;
+        int32_t safe_batch = (int32_t) max_batch;
+        int32_t min_t = (int32_t) max_batch + 1;
         bool any_stream_group = false;
+        bool any_nvme_group = false;
         for (const group & g : groups) {
-            if (!g.stream_eligible) continue;
-            any_stream_group = true;
-            min_t = std::max(min_t, stream_min_tokens_for(g));
+            // NVMe-backed groups have no resident host tensor fallback, so non-streaming ubatches must fit in cache slots
+            if (g.nvme_backed && n_expert_used > 0 && g.n_slots < g.cache.n_expert) {
+                any_nvme_group = true;
+                safe_batch = std::min<int32_t>(safe_batch, std::max<int32_t>(1, g.n_slots / n_expert_used));
+            }
+            if (prefill_stream_enabled && g.stream_eligible) {
+                any_stream_group = true;
+                min_t = std::max(min_t, stream_min_tokens_for(g));
+            }
         }
-        if (any_stream_group && n_tokens < min_t) {
-            return max_batch;
+        if (prefill_stream_enabled && any_stream_group && n_tokens >= min_t) {
+            return n_tokens;
+        }
+        if ((any_stream_group || any_nvme_group) && n_tokens > safe_batch) {
+            return safe_batch;
         }
         return n_tokens;
     }
@@ -2070,19 +2380,37 @@ struct llama_moe_cache::impl {
         return n_tokens >= stream_min_tokens_for(g);
     }
 
-    ggml_tensor * get_stream_experts(int32_t il, const ggml_tensor * t, int64_t n_tokens) const {
+    int32_t prefill_stream_tiles(int32_t il, int64_t n_tokens) const {
+        if (!prefill_stream_eligible(il, n_tokens)) return 0;
+        const group & g = groups[layers[il].group];
+        return g.stream_n_tiles;
+    }
+
+    ggml_tensor * get_stream_tile_experts(int32_t il, int32_t tile_idx, const ggml_tensor * t, int64_t n_tokens) const {
         if (!t || il < 0 || (size_t) il >= layers.size()) return nullptr;
         const layer & l = layers[il];
         if (l.group < 0) return nullptr;
         const group & g = groups[l.group];
-        if (!g.stream_eligible) return nullptr;
+        if (!g.stream_eligible || tile_idx < 0 || tile_idx >= g.stream_n_tiles) return nullptr;
         auto it = bindings.find(weight_of(t));
         if (it == bindings.end()) return nullptr;
         const int32_t part = it->second.part;
         const bool use_double = g.stream_double_buf && (n_tokens >= 256);
-        const int32_t bank_idx = (use_double && (l.stream_idx & 1)) ? 1 : 0;
-        if (part < 0 || (size_t) part >= g.stream_views[bank_idx].size()) return nullptr;
-        return g.stream_views[bank_idx][(size_t) part];
+        const int32_t seq = l.stream_idx * g.stream_n_tiles + tile_idx;
+        const int32_t bank_idx = (use_double && (seq & 1)) ? 1 : 0;
+        if (part < 0 || (size_t) part >= l.stream_views[bank_idx].size()) return nullptr;
+        return l.stream_views[bank_idx][(size_t) part];
+    }
+
+    ggml_tensor * get_stream_experts(int32_t il, const ggml_tensor * t, int64_t n_tokens) const {
+        return get_stream_tile_experts(il, 0, t, n_tokens);
+    }
+
+    ggml_tensor * get_tile_slot_map(int32_t il, int32_t tile_idx, int64_t n_tokens, int64_t n_expert_used) const {
+        if (!prefill_stream_eligible(il, n_tokens) || n_expert_used <= 0) return nullptr;
+        const layer & l = layers[(size_t) il];
+        if (tile_idx < 0 || (size_t) tile_idx >= l.tile_slot_maps.size()) return nullptr;
+        return l.tile_slot_maps[(size_t) tile_idx];
     }
 
     void mark_layer_stream_mode(int32_t il, bool streaming) {
@@ -2167,14 +2495,15 @@ struct llama_moe_cache::impl {
             int32_t expert, int32_t slot, size_t & bytes) const {
         bytes = 0;
         if (l.experts.empty() || l.experts.size() != g.banks.size() ||
-                !same_layout(l.experts, g.ref) || expert < 0 || slot < 0 || slot >= g.n_slots ||
+                !(g.mixed_quant ? same_shape_quant(l.experts, g.ref) : same_layout(l.experts, g.ref)) ||
+                expert < 0 || slot < 0 || slot >= g.n_slots ||
                 expert >= g.cache.n_expert) return false;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * src = l.experts[ip];
             const ggml_tensor * bank = g.banks[ip];
             if (!is_host_weight(src) || !src->data || !bank || expert >= src->ne[2]) return false;
             const size_t stride = src->nb[2];
-            if (stride == 0 || bytes > SIZE_MAX - stride) return false;
+            if (stride == 0 || stride > g.bank_part_stride[ip] || bytes > SIZE_MAX - stride) return false;
             bytes += stride;
         }
         return true;
@@ -2260,10 +2589,11 @@ struct llama_moe_cache::impl {
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                 const ggml_tensor * src = l.experts[ip];
                 ggml_tensor * bank = g.banks[ip];
-                const size_t stride = src->nb[2];
+                const size_t copy_len = src->nb[2];
+                const size_t vram_stride = g.bank_part_stride[ip];
                 ggml_backend_tensor_set_async(devices[device].backend, bank,
-                        (const uint8_t *) src->data + (size_t) candidate.expert*stride,
-                        (size_t) candidate.slot*stride, stride);
+                        (const uint8_t *) src->data + (size_t) candidate.expert*copy_len,
+                        (size_t) candidate.slot*vram_stride, copy_len);
             }
             device_written[device] = true;
         }
@@ -2526,7 +2856,7 @@ struct llama_moe_cache::impl {
         if (l.group < 0 || (size_t) l.group >= groups.size() || b.part < 0 ||
                 (size_t) b.part >= l.experts.size() || weight_of(l.experts[b.part]) != weight_of(src)) return 0;
         const group & g = groups[l.group];
-        if (g.nvme_backed) return 0;
+        if (g.nvme_backed || g.mixed_quant) return 0;
         if (g.device < 0 || (size_t) g.device >= devices.size() || (size_t) b.part >= g.banks.size()) return 0;
         const device & d = devices[g.device];
         if (backend != d.backend || d.model_device < 0 ||
@@ -2690,14 +3020,15 @@ struct llama_moe_cache::impl {
                     const ggml_tensor * w = l.experts[ip];
                     ggml_tensor * bank = g.banks[ip];
                     const size_t expert_size = w->nb[2];
+                    const size_t vram_stride = g.bank_part_stride[ip];
                     for (size_t i = 0; i < l.share_plan.fills.size();) {
                         size_t n = 1;
-                        while (i+n < l.share_plan.fills.size() &&
+                        while (vram_stride == expert_size && i+n < l.share_plan.fills.size() &&
                                 l.share_plan.fills[i+n].expert == l.share_plan.fills[i].expert + (int32_t) n &&
                                 l.share_plan.fills[i+n].slot == l.share_plan.fills[i].slot + (int32_t) n) ++n;
                         ggml_backend_tensor_set_async(d.backend, bank,
                                 (const uint8_t *) w->data + l.share_plan.fills[i].expert*expert_size,
-                                l.share_plan.fills[i].slot*expert_size, n*expert_size);
+                                l.share_plan.fills[i].slot*vram_stride, n*expert_size);
                         bytes += n*expert_size;
                         i += n;
                     }
@@ -2714,10 +3045,19 @@ struct llama_moe_cache::impl {
             if (dst != map) ggml_backend_tensor_set_async(backend, dst, map->data, 0, ggml_nbytes(map));
             return true;
         }
-        auto it = layer_of.find(src);
-        if (it == layer_of.end()) return false;
+        int32_t il = -1;
+        int32_t tile_idx = 0;
+        bool is_tile_map = false;
+        if (auto it = layer_of.find(src); it != layer_of.end()) {
+            il = it->second;
+        } else if (auto it_t = tile_of.find(src); it_t != tile_of.end()) {
+            il = it_t->second.first;
+            tile_idx = it_t->second.second;
+            is_tile_map = true;
+        } else {
+            return false;
+        }
         if (phase == GGML_BACKEND_SCHED_COPY_PHASE_QUERY) return true;
-        const int32_t il = it->second;
         layer & l = layers[il];
         group & g = groups[l.group];
         device & d = devices[g.device];
@@ -2733,7 +3073,7 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(lookup && "MoE cache slot map must feed GET_ROWS");
         const ggml_tensor * selected = lookup->src[1];
         bool graph_has_fused_moe = false;
-        ggml_tensor * cur_rw = lazy_exact_need_rw ? l.router_weights : nullptr;
+        ggml_tensor * cur_rw = (lazy_exact_need_rw || gate_renorm_gamma > 0.0f) ? l.router_weights : nullptr;
         bool rw_in_graph = false;
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             const ggml_tensor * node = ggml_graph_node(graph, i);
@@ -2752,8 +3092,8 @@ struct llama_moe_cache::impl {
         {
             const int64_t est_K = n_expert_used > 0 ? (int64_t) n_expert_used : 1;
             const int64_t est_T = (int64_t) (ggml_nelements(selected) / (size_t) est_K);
-            if (est_T > max_batch && prefill_stream_eligible(il, est_T)) {
-                return copy_prefill_stream(backend, il, src, dst, selected, est_T, est_K);
+            if (is_tile_map || (est_T > max_batch && prefill_stream_eligible(il, est_T))) {
+                return copy_prefill_stream(backend, il, tile_idx, src, dst, selected, est_T, est_K);
             }
             if (stream_pass_active) {
                 finalize_stream_pass(backend);
@@ -2967,7 +3307,8 @@ struct llama_moe_cache::impl {
         const bool spec_gate_active = (!lazy_exact_replay || scoped_exact_replay) &&
                 (spec_verify_active && (eff_spec_max_misses >= 0 || eff_spec_admit_max_rank >= 0) &&
                 T > 1);
-        if (spec_gate_active && il < spec_protect_min_layer) {
+        const bool layer_ram_pinned_pre = g.nvme_backed && g.ram_pin_base[(size_t) l.owner] >= 0;
+        if (spec_gate_active && il < spec_protect_min_layer && !layer_ram_pinned_pre) {
             eff_spec_max_misses = 0;
             eff_spec_admit_max_rank = 0;
         }
@@ -3027,7 +3368,7 @@ struct llama_moe_cache::impl {
             }
             if (spec_gate_active) {
                 const int32_t spec_ram_max_rank = (g.nvme_backed && (layer_ram_pinned || ram_slots != nullptr))
-                        ? ((il < spec_protect_min_layer) ? spec_ram_mid_rank : spec_ram_max_rank_cfg)
+                        ? ((il < spec_protect_min_layer && !layer_ram_pinned) ? spec_ram_mid_rank : spec_ram_max_rank_cfg)
                         : 0;
                 for (int64_t t = 1; t < T; ++t) {
                     if (tok_is_base(t)) continue;
@@ -3301,17 +3642,18 @@ struct llama_moe_cache::impl {
                     ++nvme_t2_ram_hits;
                     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                         ggml_tensor * bank = g.banks[ip];
-                        const size_t expert_size = bank->nb[2];
-                        const uint8_t * src_ptr = nvme_ram_expert_ptr(g, rs, ip);
+                        const size_t expert_size = l.experts[ip]->nb[2];
+                        const size_t vram_stride = g.bank_part_stride[ip];
+                        const uint8_t * src_ptr = nvme_ram_expert_ptr(g, l, rs, ip);
 #ifdef GGML_USE_CUDA
                         if (use_copy_stream) {
                             ggml_backend_cuda_set_tensor_async_copy(backend, bank, src_ptr,
-                                    (size_t) vs * expert_size, expert_size);
+                                    (size_t) vs * vram_stride, expert_size);
                         } else
 #endif
                         {
                             ggml_backend_tensor_set_async(backend, bank, src_ptr,
-                                    (size_t) vs * expert_size, expert_size);
+                                    (size_t) vs * vram_stride, expert_size);
                         }
                         bytes += expert_size;
                     }
@@ -3341,17 +3683,18 @@ struct llama_moe_cache::impl {
                     if (g.ram_slot_inflight[(size_t) rs] == 0) {
                         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                             ggml_tensor * bank = g.banks[ip];
-                            const size_t expert_size = bank->nb[2];
-                            const uint8_t * src_ptr = nvme_ram_expert_ptr(g, rs, ip);
+                            const size_t expert_size = l.experts[ip]->nb[2];
+                            const size_t vram_stride = g.bank_part_stride[ip];
+                            const uint8_t * src_ptr = nvme_ram_expert_ptr(g, l, rs, ip);
 #ifdef GGML_USE_CUDA
                             if (use_copy_stream) {
                                 ggml_backend_cuda_set_tensor_async_copy(backend, bank, src_ptr,
-                                        (size_t) vs * expert_size, expert_size);
+                                        (size_t) vs * vram_stride, expert_size);
                             } else
 #endif
                             {
                                 ggml_backend_tensor_set_async(backend, bank, src_ptr,
-                                        (size_t) vs * expert_size, expert_size);
+                                        (size_t) vs * vram_stride, expert_size);
                             }
                             bytes += expert_size;
                         }
@@ -3446,21 +3789,22 @@ struct llama_moe_cache::impl {
                 const ggml_tensor * w = l.experts[ip];
                 ggml_tensor * bank = g.banks[ip];
                 const size_t expert_size = w->nb[2];
+                const size_t vram_stride = g.bank_part_stride[ip];
                 for (size_t i = 0; i < fills.size();) {
                     size_t n = 1;
-                    while (i+n < fills.size() && fills[i+n].expert == fills[i].expert + (int32_t)n &&
+                    while (vram_stride == expert_size && i+n < fills.size() && fills[i+n].expert == fills[i].expert + (int32_t)n &&
                             fills[i+n].slot == fills[i].slot + (int32_t)n) ++n;
 #ifdef GGML_USE_CUDA
                     if (use_copy_stream) {
                         ggml_backend_cuda_set_tensor_async_copy(backend, bank,
                                 (const uint8_t *) w->data + fills[i].expert*expert_size,
-                                fills[i].slot*expert_size, n*expert_size);
+                                fills[i].slot*vram_stride, n*expert_size);
                     } else
 #endif
                     {
                         ggml_backend_tensor_set_async(backend, bank,
                                 (const uint8_t *) w->data + fills[i].expert*expert_size,
-                                fills[i].slot*expert_size, n*expert_size);
+                                fills[i].slot*vram_stride, n*expert_size);
                     }
                     bytes += n*expert_size;
                     i += n;
@@ -3516,6 +3860,47 @@ struct llama_moe_cache::impl {
             prof_dec_t2_hits += (uint64_t) fills.size();
         }
         const void * map_src = (const void *) final_map_i32;
+        if (gate_renorm_gamma > 0.0f && K > 0 && (size_t) (T * K) == ids.size()) {
+            if (have_rw && cur_rw) {
+                const int32_t ne_r = g.cache.n_expert;
+                bool modified = false;
+                for (int64_t t = 0; t < T; ++t) {
+                    float w_tot = 0.0f;
+                    float w_surv = 0.0f;
+                    int n_gated = 0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        const int32_t e = ids[(size_t) (t * K + k)];
+                        const float w = rw_buf[(size_t) (t * K + k)];
+                        w_tot += w;
+                        const int32_t sl = (e >= 0 && e < ne_r) ? final_map_i32[e] : -1;
+                        if (sl < 0 || sl >= g.n_slots) {
+                            ++n_gated;
+                        } else {
+                            w_surv += w;
+                        }
+                    }
+                    if (n_gated > 0 && w_surv > 1e-6f && w_tot > w_surv * 1.001f) {
+                        const float mult = std::min(gate_renorm_max, std::pow(w_tot / w_surv, gate_renorm_gamma));
+                        for (int64_t k = 0; k < K; ++k) {
+                            const int32_t e = ids[(size_t) (t * K + k)];
+                            const int32_t sl = (e >= 0 && e < ne_r) ? final_map_i32[e] : -1;
+                            if (sl < 0 || sl >= g.n_slots) {
+                                rw_buf[(size_t) (t * K + k)] = 0.0f;
+                            } else {
+                                rw_buf[(size_t) (t * K + k)] *= mult;
+                            }
+                        }
+                        modified = true;
+                        ++gate_renorm_applied;
+                    }
+                }
+                if (modified) {
+                    ggml_backend_tensor_set_async(backend, cur_rw, rw_buf.data(), 0, ggml_nbytes(cur_rw));
+                }
+            } else {
+                ++gate_renorm_skipped;
+            }
+        }
         ggml_backend_tensor_set_async(backend, dst, map_src, 0, ggml_nbytes(src));
 
         size_t launched_pf_count = 0;
@@ -3693,10 +4078,11 @@ struct llama_moe_cache::impl {
                             }
                             for (size_t ip = 0; ip < nl.experts.size(); ++ip) {
                                 ggml_tensor * bank = ng_mut.banks[ip];
-                                const size_t expert_size = bank->nb[2];
+                                const size_t expert_size = nl.experts[ip]->nb[2];
+                                const size_t vram_stride = ng_mut.bank_part_stride[ip];
                                 ggml_backend_cuda_set_tensor_async_copy(backend, bank,
-                                        nvme_ram_expert_ptr(ng_mut, rs, ip),
-                                        (size_t) vs * expert_size, expert_size);
+                                        nvme_ram_expert_ptr(ng_mut, nl, rs, ip),
+                                        (size_t) vs * vram_stride, expert_size);
                                 pf_bytes += expert_size;
                             }
                         }
@@ -3765,10 +4151,11 @@ struct llama_moe_cache::impl {
                         const ggml_tensor * w = nl.experts[ip];
                         ggml_tensor * bank = g.banks[ip];
                         const size_t expert_size = w->nb[2];
+                        const size_t vram_stride = g.bank_part_stride[ip];
                         for (size_t i = 0; i < la_fills.size(); ++i) {
                             ggml_backend_cuda_set_tensor_async_copy(backend, bank,
                                     (const uint8_t *) w->data + (size_t) la_fills[i].expert * expert_size,
-                                    (size_t) la_fills[i].slot * expert_size, expert_size);
+                                    (size_t) la_fills[i].slot * vram_stride, expert_size);
                             pf_bytes += expert_size;
                         }
                     }
@@ -3892,7 +4279,9 @@ struct llama_moe_cache::impl {
                 g.bounce_slot_stride = min_slab_stride;
             }
         }
-        const size_t alloc_bytes = (size_t) STREAM_BOUNCE_SLOTS * g.bounce_slot_stride + 4096u;
+        g.bounce_n_slots = (g.bounce_slot_stride > 8u * 1048576u) ? 48 : STREAM_BOUNCE_SLOTS;
+        active_bounce_slots = g.bounce_n_slots;
+        const size_t alloc_bytes = (size_t) g.bounce_n_slots * g.bounce_slot_stride + 4096u;
 #ifdef GGML_USE_CUDA
         ggml_backend_buffer_type_t b_buft = ggml_backend_cuda_host_buffer_type();
 #else
@@ -3904,12 +4293,12 @@ struct llama_moe_cache::impl {
         }
         uintptr_t raw = (uintptr_t) ggml_backend_buffer_get_base(g.bounce_buffer.get());
         g.bounce_base_aligned = (uint8_t *) ((raw + 4095u) & ~uintptr_t(4095));
-        g.bounce_head_pad.assign((size_t) STREAM_BOUNCE_SLOTS * n_parts, 0);
+        g.bounce_head_pad.assign((size_t) g.bounce_n_slots * n_parts, 0);
         LLAMA_LOG_INFO("jt_prefill_stream: allocated %d-slot pinned-RAM bounce ring (%.2f MiB, stride=%.2f MiB)\n",
-                STREAM_BOUNCE_SLOTS, alloc_bytes / 1048576.0, g.bounce_slot_stride / 1048576.0);
+                g.bounce_n_slots, alloc_bytes / 1048576.0, g.bounce_slot_stride / 1048576.0);
         if (nvme_uring_fixed && !nvme_ring.has_registered_buffers()) {
-            std::vector<std::pair<void *, size_t>> bufs((size_t) STREAM_BOUNCE_SLOTS);
-            for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+            std::vector<std::pair<void *, size_t>> bufs((size_t) g.bounce_n_slots);
+            for (int32_t b = 0; b < g.bounce_n_slots; ++b) {
                 bufs[(size_t) b] = { g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride, g.bounce_slot_stride };
             }
             nvme_was_fixed_buf = nvme_ring.register_buffers(bufs);
@@ -3922,14 +4311,14 @@ struct llama_moe_cache::impl {
     bool can_use_gguf_slab(const group & g, int32_t il) const {
         if (!prefill_gguf_slab_enabled || !g.nvme_backed || il < 0 || (size_t) il >= layers.size()) return false;
         const layer & pl = layers[(size_t) il];
-        if (pl.nvme_locs.empty() || pl.nvme_locs.size() != g.banks.size()) return false;
+        if (pl.nvme_locs.empty() || pl.nvme_locs.size() != pl.experts.size()) return false;
         for (size_t ip = 0; ip < pl.nvme_locs.size(); ++ip) {
-            if (pl.nvme_locs[ip].stride != g.banks[ip]->nb[2]) return false;
+            if (pl.nvme_locs[ip].stride != pl.experts[ip]->nb[2]) return false;
         }
         return true;
     }
 
-    void build_prefill_slabs(const group & g, int32_t il) {
+    void build_prefill_slabs(const group & g, int32_t il, int32_t e_lo, int32_t e_hi) {
         pref_slabs.clear();
         pref_slabs_d0.clear();
         pref_slabs_d1.clear();
@@ -3939,6 +4328,8 @@ struct llama_moe_cache::impl {
         pref_slabs_done = 0;
         const layer & pl = layers[(size_t) il];
         const int32_t ne = g.cache.n_expert;
+        e_lo = std::clamp<int32_t>(e_lo, 0, ne);
+        e_hi = std::clamp<int32_t>(e_hi, e_lo, ne);
         const uint64_t zfs_rec = 1048576ULL;
         const uint64_t slab_bytes = (uint64_t) prefill_slab_mib * zfs_rec;
         for (size_t ip = 0; ip < pl.nvme_locs.size(); ++ip) {
@@ -3947,13 +4338,15 @@ struct llama_moe_cache::impl {
             const uint64_t expert_size = (uint64_t) loc.stride;
             const uint64_t part_end = part_start + (uint64_t) ne * expert_size;
             const uint64_t aligned_part_end = (part_end + 4095ULL) & ~4095ULL;
-            uint64_t off = part_start & ~(zfs_rec - 1ULL);
-            while (off < part_end) {
+            const uint64_t tile_start = part_start + (uint64_t) e_lo * expert_size;
+            const uint64_t tile_end   = part_start + (uint64_t) e_hi * expert_size;
+            uint64_t off = tile_start & ~(zfs_rec - 1ULL);
+            while (off < tile_end) {
                 const uint64_t next_off = off + slab_bytes;
                 const uint64_t r_end = std::min(next_off, aligned_part_end);
                 const uint32_t r_len = (uint32_t) (r_end - off);
-                const uint64_t u_beg = std::max(off, part_start);
-                const uint64_t u_end = std::min(r_end, part_end);
+                const uint64_t u_beg = std::max(off, tile_start);
+                const uint64_t u_end = std::min(r_end, tile_end);
                 GGML_ASSERT(u_end > u_beg && r_len <= g.bounce_slot_stride);
                 stream_slab_job j;
                 j.file_idx   = loc.file_idx;
@@ -3964,7 +4357,7 @@ struct llama_moe_cache::impl {
                 j.read_len   = r_len;
                 j.min_valid  = (uint32_t) (u_end - off);
                 j.buf_off    = (uint32_t) (u_beg - off);
-                j.dst_off    = (size_t) (u_beg - part_start);
+                j.dst_off    = (size_t) (u_beg - tile_start);
                 j.copy_len   = (uint32_t) (u_end - u_beg);
                 j.e_first    = (int32_t) ((u_beg - part_start) / expert_size);
                 j.e_last     = (int32_t) ((u_end - 1ULL - part_start) / expert_size);
@@ -4027,10 +4420,11 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(si >= 0 && (size_t) si < pref_slabs.size());
         const stream_slab_job & j = pref_slabs[(size_t) si];
         ggml_tensor * bank = g.banks[j.part_idx];
-        const size_t bank_base = (size_t) ((bank_idx == 1 && g.stream_double_buf) ? g.cache.n_expert : 0);
+        const size_t bank_byte_base = (size_t) ((bank_idx == 1 && g.stream_double_buf) ? g.stream_tile_experts : 0) *
+                g.bank_part_stride[j.part_idx];
         const uint8_t * src_ptr = g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride + j.buf_off;
         ggml_backend_cuda_set_tensor_async_copy(backend, bank, src_ptr,
-                bank_base * bank->nb[2] + j.dst_off, j.copy_len);
+                bank_byte_base + j.dst_off, j.copy_len);
         pp_h2d_bytes += j.copy_len;
         devices[(size_t) g.device].copy_stream_pending = true;
         bounce_state[b] = 3;
@@ -4043,10 +4437,11 @@ struct llama_moe_cache::impl {
 #endif
     }
 
-    void enqueue_bounce_slab(group & g, int32_t il, size_t si, int32_t b) {
+    void enqueue_bounce_slab(group & g, int32_t il, int32_t tile_idx, size_t si, int32_t b) {
         const stream_slab_job & j = pref_slabs[si];
         bounce_state[b] = 1;
         bounce_layer[b] = il;
+        bounce_tile_idx[b] = tile_idx;
         bounce_expert[b] = -1;
         bounce_slab_idx[b] = (int32_t) si;
         bounce_io_rem[b] = 1;
@@ -4071,13 +4466,16 @@ struct llama_moe_cache::impl {
         nvme_t3_ssd_bytes += j.read_len;
     }
 
-    uint8_t * bounce_slot_part_ptr(const group & g, int32_t b, size_t ip) const {
+    uint8_t * bounce_slot_part_ptr(const group & g, const layer & l, int32_t b, size_t ip) const {
+        if (g.epack_enabled) {
+            return g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride + l.epack_part_offs[ip];
+        }
         return g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride + g.bounce_part_offs[ip];
     }
 
-    const uint8_t * bounce_slot_expert_ptr(const group & g, int32_t b, size_t ip) const {
-        if (g.epack_enabled) return bounce_slot_part_ptr(g, b, ip);
-        return bounce_slot_part_ptr(g, b, ip) + g.bounce_head_pad[(size_t) b * g.banks.size() + ip];
+    const uint8_t * bounce_slot_expert_ptr(const group & g, const layer & l, int32_t b, size_t ip) const {
+        if (g.epack_enabled) return bounce_slot_part_ptr(g, l, b, ip);
+        return bounce_slot_part_ptr(g, l, b, ip) + g.bounce_head_pad[(size_t) b * g.banks.size() + ip];
     }
 
     void poll_bounce_events(ggml_backend * backend) {
@@ -4088,7 +4486,7 @@ struct llama_moe_cache::impl {
             if (ggml_backend_cuda_copy_stream_ring_event_ready(backend, k)) {
                 ring_ev_pending[k] = false;
                 const uint64_t g_done = ring_ev_gen[k];
-                for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+                for (int32_t b = 0; b < active_bounce_slots; ++b) {
                     if (bounce_state[b] == 4 && bounce_ev_slot[b] == k && bounce_ev_gen[b] == g_done) {
                         bounce_state[b] = 0;
                     }
@@ -4114,7 +4512,7 @@ struct llama_moe_cache::impl {
             ggml_backend_cuda_copy_stream_ring_event_sync(backend, k);
             ring_ev_pending[k] = false;
             const uint64_t g_done = ring_ev_gen[k];
-            for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+            for (int32_t b = 0; b < active_bounce_slots; ++b) {
                 if (bounce_state[b] == 4 && bounce_ev_slot[b] == k && bounce_ev_gen[b] == g_done) {
                     bounce_state[b] = 0;
                 }
@@ -4125,7 +4523,7 @@ struct llama_moe_cache::impl {
         ring_ev_pending[k] = true;
         ring_ev_gen[k] = gen;
         next_ring_ev = (k + 1) % GGML_CUDA_COPY_RING_EVENTS;
-        for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+        for (int32_t b = 0; b < active_bounce_slots; ++b) {
             if (bounce_state[b] == 3) {
                 bounce_state[b] = 4;
                 bounce_ev_slot[b] = k;
@@ -4139,17 +4537,17 @@ struct llama_moe_cache::impl {
     }
 
     int32_t alloc_free_bounce_slot(ggml_backend * backend) {
-        for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+        for (int32_t b = 0; b < active_bounce_slots; ++b) {
             if (bounce_state[b] == 0) return b;
         }
         poll_bounce_events(backend);
-        for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+        for (int32_t b = 0; b < active_bounce_slots; ++b) {
             if (bounce_state[b] == 0) return b;
         }
         if (unrecorded_h2d_count > 0) {
             flush_bounce_h2d_event(backend);
             poll_bounce_events(backend);
-            for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+            for (int32_t b = 0; b < active_bounce_slots; ++b) {
                 if (bounce_state[b] == 0) return b;
             }
         }
@@ -4158,14 +4556,17 @@ struct llama_moe_cache::impl {
 
     void submit_bounce_h2d(ggml_backend * backend, group & g, int32_t b, int32_t bank_idx) {
 #ifdef GGML_USE_CUDA
-        const int32_t e = bounce_expert[b];
-        const int32_t bank_base = (bank_idx == 1 && g.stream_double_buf) ? g.cache.n_expert : 0;
-        const size_t vs = (size_t) (bank_base + e);
-        for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+        const layer & bl = layers[(size_t) bounce_layer[b]];
+        const int32_t local_e = bounce_expert[b] - pref_e_lo;
+        GGML_ASSERT(local_e >= 0 && local_e < g.stream_tile_experts);
+        for (size_t ip = 0; ip < bl.experts.size(); ++ip) {
             ggml_tensor * bank = g.banks[ip];
-            const size_t expert_size = bank->nb[2];
+            const size_t expert_size = bl.experts[ip]->nb[2];
+            const size_t bank_byte_base = (size_t) ((bank_idx == 1 && g.stream_double_buf) ? g.stream_tile_experts : 0) *
+                    g.bank_part_stride[ip];
             ggml_backend_cuda_set_tensor_async_copy(backend, bank,
-                    bounce_slot_expert_ptr(g, b, ip), vs * expert_size, expert_size);
+                    bounce_slot_expert_ptr(g, bl, b, ip),
+                    bank_byte_base + (size_t) local_e * expert_size, expert_size);
             pp_h2d_bytes += expert_size;
         }
         devices[(size_t) g.device].copy_stream_pending = true;
@@ -4179,28 +4580,28 @@ struct llama_moe_cache::impl {
 #endif
     }
 
-    void enqueue_bounce_expert(group & g, int32_t il, int32_t e, int32_t b) {
+    void enqueue_bounce_expert(group & g, int32_t il, int32_t tile_idx, int32_t e, int32_t b) {
         const layer & l = layers[(size_t) il];
         bounce_state[b] = 1;
         bounce_layer[b] = il;
+        bounce_tile_idx[b] = tile_idx;
         bounce_expert[b] = e;
         bounce_slab_idx[b] = -1;
-        if (g.epack_enabled) {
+        if (g.epack_enabled && l.epack_enabled) {
             bounce_io_rem[b] = 1;
-            const uint64_t align_offs = g.epack_data_offset +
-                    ((uint64_t) l.owner * (uint64_t) g.cache.n_expert + (uint64_t) e) * g.epack_record_stride;
+            const uint64_t align_offs = l.epack_layer_offset + (uint64_t) e * l.epack_record_stride;
             uint8_t * dst = g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride;
             bounce_file_idx[b][0] = g.epack_file_idx;
             bounce_align_offs[b][0] = align_offs;
-            bounce_align_len[b][0] = g.epack_read_len;
-            bounce_min_valid[b][0] = g.epack_read_len;
+            bounce_align_len[b][0] = l.epack_read_len;
+            bounce_min_valid[b][0] = l.epack_read_len;
             const uint64_t ud = STREAM_UD_TAG | ((uint64_t) b << 16);
-            if (!nvme_ring.enqueue_read_fixed(g.epack_file_idx, align_offs, dst, g.epack_read_len, (uint16_t) b, ud)) {
+            if (!nvme_ring.enqueue_read_fixed(g.epack_file_idx, align_offs, dst, l.epack_read_len, (uint16_t) b, ud)) {
                 GGML_ABORT("jt_prefill_stream: epack enqueue_read_fixed failed L%d E%d", il, e);
             }
             ++bounce_io_inflight_total;
-            pp_ssd_bytes += g.epack_read_len;
-            nvme_t3_ssd_bytes += g.epack_read_len;
+            pp_ssd_bytes += l.epack_read_len;
+            nvme_t3_ssd_bytes += l.epack_read_len;
             return;
         }
         const size_t n_parts = l.nvme_locs.size();
@@ -4214,7 +4615,7 @@ struct llama_moe_cache::impl {
             const uint32_t valid_len = (uint32_t) loc.stride;
             const uint32_t align_len = (uint32_t) (((size_t) head_pad + (size_t) valid_len + 4095u) & ~size_t(4095));
             g.bounce_head_pad[(size_t) b * n_parts + ip] = head_pad;
-            uint8_t * dst = bounce_slot_part_ptr(g, b, ip);
+            uint8_t * dst = bounce_slot_part_ptr(g, l, b, ip);
             bounce_file_idx[b][ip] = loc.file_idx;
             bounce_align_offs[b][ip] = align_offs;
             bounce_align_len[b][ip] = align_len;
@@ -4247,13 +4648,14 @@ struct llama_moe_cache::impl {
             return;
         }
         const int32_t b = (int32_t) ((cqe.user_data >> 16) & 0xFFFFu);
-        GGML_ASSERT(b >= 0 && b < STREAM_BOUNCE_SLOTS);
+        GGML_ASSERT(b >= 0 && b < active_bounce_slots);
         if (bounce_io_inflight_total > 0) --bounce_io_inflight_total;
         if ((cqe.user_data & STREAM_SLAB_TAG) != 0) {
             GGML_ASSERT(bounce_io_rem[b] > 0);
             --bounce_io_rem[b];
             const int32_t si = bounce_slab_idx[b];
-            if (bounce_layer[b] != pref_il || !pref_use_slab || si < 0 || (size_t) si >= pref_slabs.size()) {
+            if (bounce_layer[b] != pref_il || bounce_tile_idx[b] != pref_tile_idx ||
+                    !pref_use_slab || si < 0 || (size_t) si >= pref_slabs.size()) {
                 bounce_state[b] = 0;
                 return;
             }
@@ -4284,9 +4686,10 @@ struct llama_moe_cache::impl {
         const size_t ip = (size_t) (cqe.user_data & 0xFFFFu);
         GGML_ASSERT(ip < 4);
         if (cqe.res < (int32_t) bounce_min_valid[b][ip]) {
+            const layer & bl = layers[(size_t) bounce_layer[b]];
             uint8_t * dst = g.epack_enabled
                     ? (g.bounce_base_aligned + (size_t) b * g.bounce_slot_stride)
-                    : bounce_slot_part_ptr(g, b, ip);
+                    : bounce_slot_part_ptr(g, bl, b, ip);
             if (!src_ring.pread_exact(bounce_file_idx[b][ip], bounce_align_offs[b][ip],
                     dst, bounce_align_len[b][ip], bounce_min_valid[b][ip])) {
                 GGML_ABORT("jt_prefill_stream: pread_exact failed (cqe=%d) L%d E%d",
@@ -4298,8 +4701,10 @@ struct llama_moe_cache::impl {
         if (bounce_io_rem[b] == 0) {
             const int32_t bl = bounce_layer[b];
             const int32_t be = bounce_expert[b];
-            if (bl != pref_il || (pref_active_known && !pref_active_mask[(size_t) be])) {
-                // speculative read wasn't needed or layer already moved on; recycle slot
+            if (bl != pref_il || bounce_tile_idx[b] != pref_tile_idx ||
+                    be < pref_e_lo || be >= pref_e_hi ||
+                    (pref_active_known && !pref_active_mask[(size_t) be])) {
+                // speculative read wasn't needed or tile already moved on; recycle slot
                 bounce_state[b] = 0;
             } else if (pref_bank_writable && backend != nullptr) {
                 submit_bounce_h2d(backend, g, b, pref_bank);
@@ -4356,12 +4761,13 @@ struct llama_moe_cache::impl {
 
     void flush_staged_bounce_to_h2d(ggml_backend * backend, group & g) {
         if (!pref_bank_writable || !backend) return;
-        for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
+        for (int32_t b = 0; b < active_bounce_slots; ++b) {
             if (bounce_state[b] != 2) continue;
             const int32_t bl = bounce_layer[b];
             if (bounce_slab_idx[b] >= 0) {
                 const int32_t si = bounce_slab_idx[b];
-                if (bl != pref_il || !pref_use_slab || (size_t) si >= pref_slabs.size()) {
+                if (bl != pref_il || bounce_tile_idx[b] != pref_tile_idx ||
+                        !pref_use_slab || (size_t) si >= pref_slabs.size()) {
                     bounce_state[b] = 0;
                 } else if (!slab_has_active(pref_slabs[(size_t) si])) {
                     bounce_state[b] = 0;
@@ -4373,7 +4779,9 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const int32_t be = bounce_expert[b];
-            if (bl != pref_il || (pref_active_known && !pref_active_mask[(size_t) be])) {
+            if (bl != pref_il || bounce_tile_idx[b] != pref_tile_idx ||
+                    be < pref_e_lo || be >= pref_e_hi ||
+                    (pref_active_known && !pref_active_mask[(size_t) be])) {
                 bounce_state[b] = 0;
             } else {
                 submit_bounce_h2d(backend, g, b, pref_bank);
@@ -4386,8 +4794,9 @@ struct llama_moe_cache::impl {
     bool pump_prefill_layer(ggml_backend * backend, group & g, int32_t max_ram_chunk) {
         if (pref_il < 0 || !backend) return false;
         const layer & pl = layers[(size_t) pref_il];
-        const int32_t ne = g.cache.n_expert;
-        const int32_t bank_base = (pref_bank == 1 && g.stream_double_buf) ? ne : 0;
+        const int32_t e_lo = pref_e_lo;
+        const int32_t e_hi = pref_e_hi;
+        const size_t bank_slot_off = (size_t) ((pref_bank == 1 && g.stream_double_buf) ? g.stream_tile_experts : 0);
         const int32_t pin_base = g.nvme_backed ? g.ram_pin_base[(size_t) pl.owner] : -1;
         bool did_work = false;
 
@@ -4399,13 +4808,13 @@ struct llama_moe_cache::impl {
             if (any_stream_ring_inflight()) {
                 if (reap_stream_cqes(backend, g, false) > 0) did_work = true;
             }
-            const size_t max_qd = (size_t) prefill_qd;
+            const size_t max_qd = (size_t) std::min<int32_t>(prefill_qd, active_bounce_slots);
             if (pref_use_slab) {
                 bool queued_d0 = false;
                 bool queued_d1 = false;
                 // pump drive 1 first so drive 0 doesn't hog all the bounce slots
                 if (stripe_enabled && !pref_slabs_d1.empty()) {
-                    const size_t d1_qd = (size_t) stripe_qd;
+                    const size_t d1_qd = (size_t) std::min<int32_t>(stripe_qd, std::max<int32_t>(2, active_bounce_slots / 2));
                     while (pref_next_d1 < pref_slabs_d1.size()) {
                         const size_t si = pref_slabs_d1[pref_next_d1];
                         if (!slab_has_active(pref_slabs[si])) {
@@ -4416,14 +4825,14 @@ struct llama_moe_cache::impl {
                         if (stripe_ring.inflight() >= d1_qd) break;
                         const int32_t b = alloc_free_bounce_slot(backend);
                         if (b < 0) break;
-                        enqueue_bounce_slab(g, pref_il, si, b);
+                        enqueue_bounce_slab(g, pref_il, pref_tile_idx, si, b);
                         ++pref_next_d1;
                         queued_d1 = true;
                         did_work = true;
                     }
                 }
                 const size_t d0_qd = (stripe_enabled && pref_next_d1 < pref_slabs_d1.size())
-                        ? std::min<size_t>(max_qd, (size_t) std::max<int32_t>(4, STREAM_BOUNCE_SLOTS - stripe_qd - 8))
+                        ? std::min<size_t>(max_qd, (size_t) std::max<int32_t>(4, active_bounce_slots - stripe_qd - 8))
                         : max_qd;
                 while (pref_next_d0 < pref_slabs_d0.size()) {
                     const size_t si = pref_slabs_d0[pref_next_d0];
@@ -4435,7 +4844,7 @@ struct llama_moe_cache::impl {
                     if (nvme_ring.inflight() >= d0_qd) break;
                     const int32_t b = alloc_free_bounce_slot(backend);
                     if (b < 0) break;
-                    enqueue_bounce_slab(g, pref_il, si, b);
+                    enqueue_bounce_slab(g, pref_il, pref_tile_idx, si, b);
                     ++pref_next_d0;
                     queued_d0 = true;
                     did_work = true;
@@ -4447,7 +4856,7 @@ struct llama_moe_cache::impl {
             }
             const int32_t * ram_slots = g.ram_cache.slot_map[(size_t) pl.owner];
             bool queued_sqe = false;
-            while (pref_next_e < ne) {
+            while (pref_next_e < e_hi) {
                 const int32_t e = pref_next_e;
                 if (pref_active_known && !pref_active_mask[(size_t) e]) {
                     ++pref_next_e;
@@ -4460,13 +4869,15 @@ struct llama_moe_cache::impl {
                 if (pref_bank_writable && ram_slots && ram_slots[e] >= 0 &&
                         g.ram_slot_inflight[(size_t) ram_slots[e]] == 0) {
                     const int32_t rs = ram_slots[e];
-                    const size_t vs = (size_t) (bank_base + e);
-                    for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                    const size_t local_e = (size_t) (e - e_lo);
+                    for (size_t ip = 0; ip < pl.experts.size(); ++ip) {
                         ggml_tensor * bank = g.banks[ip];
-                        const size_t expert_size = bank->nb[2];
+                        const size_t expert_size = pl.experts[ip]->nb[2];
+                        const size_t bank_byte_base = bank_slot_off * g.bank_part_stride[ip];
 #ifdef GGML_USE_CUDA
                         ggml_backend_cuda_set_tensor_async_copy(backend, bank,
-                                nvme_ram_expert_ptr(g, rs, ip), vs * expert_size, expert_size);
+                                nvme_ram_expert_ptr(g, pl, rs, ip),
+                                bank_byte_base + local_e * expert_size, expert_size);
 #endif
                         pp_h2d_bytes += expert_size;
                     }
@@ -4480,7 +4891,7 @@ struct llama_moe_cache::impl {
                 if (nvme_ring.inflight() >= max_qd) break;
                 const int32_t b = alloc_free_bounce_slot(backend);
                 if (b < 0) break;
-                enqueue_bounce_expert(g, pref_il, e, b);
+                enqueue_bounce_expert(g, pref_il, pref_tile_idx, e, b);
                 pref_loaded[(size_t) e] = 1;
                 ++pref_next_e;
                 queued_sqe = true;
@@ -4495,7 +4906,7 @@ struct llama_moe_cache::impl {
         // fast path for pinned RAM layers or regular host-RAM models
         if (!pref_bank_writable) return false;
         int32_t submitted = 0;
-        while (pref_next_e < ne && submitted < max_ram_chunk) {
+        while (pref_next_e < e_hi && submitted < max_ram_chunk) {
             if (pref_active_known && !pref_active_mask[(size_t) pref_next_e]) {
                 ++pref_next_e;
                 continue;
@@ -4507,13 +4918,15 @@ struct llama_moe_cache::impl {
             if (g.nvme_backed && pin_base >= 0) {
                 const int32_t e = pref_next_e++;
                 const int32_t rs = pin_base + e;
-                const size_t vs = (size_t) (bank_base + e);
-                for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                const size_t local_e = (size_t) (e - e_lo);
+                for (size_t ip = 0; ip < pl.experts.size(); ++ip) {
                     ggml_tensor * bank = g.banks[ip];
-                    const size_t expert_size = bank->nb[2];
+                    const size_t expert_size = pl.experts[ip]->nb[2];
+                    const size_t bank_byte_base = bank_slot_off * g.bank_part_stride[ip];
 #ifdef GGML_USE_CUDA
                     ggml_backend_cuda_set_tensor_async_copy(backend, bank,
-                            nvme_ram_expert_ptr(g, rs, ip), vs * expert_size, expert_size);
+                            nvme_ram_expert_ptr(g, pl, rs, ip),
+                            bank_byte_base + local_e * expert_size, expert_size);
 #endif
                     pp_h2d_bytes += expert_size;
                 }
@@ -4527,20 +4940,21 @@ struct llama_moe_cache::impl {
                 // coalesce contiguous runs so PCIe stays saturated
                 const int32_t e0 = pref_next_e;
                 int32_t run = 1;
-                while (e0 + run < ne && submitted + run < max_ram_chunk &&
+                while (e0 + run < e_hi && submitted + run < max_ram_chunk &&
                         pref_loaded[(size_t) (e0 + run)] == 0 &&
                         (!pref_active_known || pref_active_mask[(size_t) (e0 + run)])) {
                     ++run;
                 }
-                const size_t vs0 = (size_t) (bank_base + e0);
+                const size_t local_e0 = (size_t) (e0 - e_lo);
                 for (size_t ip = 0; ip < pl.experts.size(); ++ip) {
                     const ggml_tensor * w = pl.experts[ip];
                     ggml_tensor * bank = g.banks[ip];
                     const size_t expert_size = w->nb[2];
+                    const size_t bank_byte_base = bank_slot_off * g.bank_part_stride[ip];
 #ifdef GGML_USE_CUDA
                     ggml_backend_cuda_set_tensor_async_copy(backend, bank,
                             (const uint8_t *) w->data + (size_t) e0 * expert_size,
-                            vs0 * expert_size, (size_t) run * expert_size);
+                            bank_byte_base + local_e0 * expert_size, (size_t) run * expert_size);
 #endif
                     pp_h2d_bytes += (size_t) run * expert_size;
                 }
@@ -4564,7 +4978,6 @@ struct llama_moe_cache::impl {
             group * gp = bg_group;
             lk.unlock();
 
-            const int32_t ne = gp->cache.n_expert;
             bool synced_active = false;
             while (true) {
                 if (bg_cancel.load(std::memory_order_acquire)) {
@@ -4590,11 +5003,11 @@ struct llama_moe_cache::impl {
                     }
                 } else if (synced_active) {
                     int32_t rem = 0;
-                    for (int32_t e = 0; e < ne; ++e) {
+                    for (int32_t e = pref_e_lo; e < pref_e_hi; ++e) {
                         if (pref_active_mask[(size_t) e] && pref_loaded[(size_t) e] != 2) ++rem;
                     }
                     if (rem == 0) break;
-                } else if (pref_next_e >= ne && !any_stream_ring_inflight()) {
+                } else if (pref_next_e >= pref_e_hi && !any_stream_ring_inflight()) {
                     break;
                 }
                 if (any_stream_ring_inflight()) {
@@ -4641,6 +5054,8 @@ struct llama_moe_cache::impl {
         group * gp = (stream_active_group >= 0 && (size_t) stream_active_group < groups.size())
                 ? &groups[(size_t) stream_active_group] : nullptr;
         pref_il = -1;
+        pref_tile_idx = 0;
+        stream_cached_sel_il = -1;
         if (gp && gp->nvme_backed) {
             if (any_stream_ring_inflight()) {
                 if (nvme_ring.inflight() > 0) nvme_ring.submit(0);
@@ -4664,22 +5079,25 @@ struct llama_moe_cache::impl {
         for (int k = 0; k < GGML_CUDA_COPY_RING_EVENTS; ++k) ring_ev_pending[k] = false;
         unrecorded_h2d_count = 0;
 
-        // keep the last 1-2 streamed layers registered at class-0 so decode hits them for free
+        // keep the last 1-2 streamed banks registered at class-0 for uniform groups so decode hits them for free
         if (gp) {
             const int32_t ne = gp->cache.n_expert;
             for (int b = 0; b < 2; ++b) {
                 const int32_t last_il = stream_last_il[b];
                 if (last_il < 0 || (size_t) last_il >= layers.size()) continue;
-                const int32_t owner = layers[(size_t) last_il].owner;
-                const int32_t bank_base = (b == 1 && gp->stream_double_buf) ? ne : 0;
-                if (stream_last_active[b].size() == (size_t) ne) {
-                    for (int32_t e = 0; e < ne; ++e) {
+                if (!gp->mixed_quant && stream_last_active[b].size() == (size_t) ne) {
+                    const int32_t owner = layers[(size_t) last_il].owner;
+                    const int32_t bank_base = (b == 1 && gp->stream_double_buf) ? gp->stream_tile_experts : 0;
+                    const int32_t e_lo = std::clamp<int32_t>(stream_last_e_lo[b], 0, ne);
+                    const int32_t e_hi = std::clamp<int32_t>(stream_last_e_hi[b], e_lo, ne);
+                    for (int32_t e = e_lo; e < e_hi; ++e) {
                         if (stream_last_active[b][(size_t) e]) {
-                            gp->cache.register_inplace_slot(owner, e, bank_base + e);
+                            gp->cache.register_inplace_slot(owner, e, bank_base + (e - e_lo));
                         }
                     }
                 }
                 stream_last_il[b] = -1;
+                stream_last_e_lo[b] = stream_last_e_hi[b] = 0;
                 stream_last_active[b].clear();
             }
             if (cache_router_bias_enabled && backend != nullptr) {
@@ -4695,7 +5113,8 @@ struct llama_moe_cache::impl {
         stream_active_group = -1;
     }
 
-    bool copy_prefill_stream(ggml_backend * backend, int32_t il, const ggml_tensor * src, ggml_tensor * dst,
+    bool copy_prefill_stream(ggml_backend * backend, int32_t il, int32_t tile_idx,
+            const ggml_tensor * src, ggml_tensor * dst,
             const ggml_tensor * selected, int64_t T, int64_t K) {
 #ifdef GGML_USE_CUDA
         const int64_t t_cb0 = ggml_time_us();
@@ -4704,10 +5123,15 @@ struct llama_moe_cache::impl {
         group & g = groups[(size_t) l.group];
         device & d = devices[(size_t) g.device];
         const int32_t ne = g.cache.n_expert;
+        const int32_t tile_e = g.stream_tile_experts;
+        const int32_t n_tiles = g.stream_n_tiles;
+        const int32_t e_lo = tile_idx * tile_e;
+        const int32_t e_hi = std::min<int32_t>(ne, e_lo + tile_e);
         const bool use_double = g.stream_double_buf && (T >= 256);
-        const int32_t reserved_slots = use_double ? (2 * ne) : ne;
-        const int32_t bank_idx = (use_double && (l.stream_idx & 1)) ? 1 : 0;
-        const int32_t bank_base = (bank_idx == 1 && use_double) ? ne : 0;
+        const int32_t reserved_slots = use_double ? (2 * tile_e) : tile_e;
+        const int32_t global_seq = l.stream_idx * n_tiles + tile_idx;
+        const int32_t bank_idx = (use_double && (global_seq & 1)) ? 1 : 0;
+        const size_t bank_slot_off = (size_t) ((bank_idx == 1 && use_double) ? tile_e : 0);
         const int32_t pin_base = g.nvme_backed ? g.ram_pin_base[(size_t) l.owner] : -1;
 
         // first streaming layer of this pass: drain leftover decode IO and clear only [0..reserved_slots-1]
@@ -4732,10 +5156,14 @@ struct llama_moe_cache::impl {
             g.cache.invalidate_slot_range(0, reserved_slots);
             stream_pass_active = true;
             stream_active_group = l.group;
+            stream_cached_sel_il = -1;
             stream_last_il[0] = stream_last_il[1] = -1;
+            stream_last_e_lo[0] = stream_last_e_lo[1] = 0;
+            stream_last_e_hi[0] = stream_last_e_hi[1] = 0;
             stream_last_active[0].clear();
             stream_last_active[1].clear();
             pref_il = -1;
+            pref_tile_idx = 0;
             pref_use_slab = false;
             for (int32_t b = 0; b < STREAM_BOUNCE_SLOTS; ++b) {
                 bounce_state[b] = 0;
@@ -4751,27 +5179,40 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // D2H selected_experts and sync stream 0 (bg_stream_thread keeps overlapping NVMe + H2D in the meantime)
-        ids.resize(ggml_nelements(selected));
-        ggml_backend_tensor_get_async(backend, selected, ids.data(), 0, ggml_nbytes(selected));
-        ggml_backend_synchronize(backend);
-
-        std::vector<uint8_t> active_mask((size_t) ne, 0);
-        std::vector<uint32_t> freq((size_t) ne, 0);
-        int32_t n_active = 0;
-        for (size_t i = 0; i < ids.size(); ++i) {
-            const int32_t e = ids[i];
-            if (e < 0 || e >= ne) continue;
-            if (!active_mask[(size_t) e]) {
-                active_mask[(size_t) e] = 1;
-                ++n_active;
+        // sync stream 0 (overlapped with bg_stream_thread loading this tile into bank_idx) so the opposite bank
+        // is finished before we start prefetching the next tile/layer into it; D2H selected_experts once per layer
+        if (tile_idx == 0 || stream_cached_sel_il != il) {
+            ids.resize(ggml_nelements(selected));
+            ggml_backend_tensor_get_async(backend, selected, ids.data(), 0, ggml_nbytes(selected));
+            ggml_backend_synchronize(backend);
+            stream_cached_active_mask.assign((size_t) ne, 0);
+            stream_cached_freq.assign((size_t) ne, 0);
+            int32_t n_act = 0;
+            for (size_t i = 0; i < ids.size(); ++i) {
+                const int32_t e = ids[i];
+                if (e < 0 || e >= ne) continue;
+                if (!stream_cached_active_mask[(size_t) e]) {
+                    stream_cached_active_mask[(size_t) e] = 1;
+                    ++n_act;
+                }
+                ++stream_cached_freq[(size_t) e];
             }
-            ++freq[(size_t) e];
+            stream_cached_n_active = n_act;
+            stream_cached_sel_il = il;
+            pp_calls += 1;
+            pp_tokens += (uint64_t) T;
+        } else {
+            ggml_backend_synchronize(backend);
         }
-        pp_calls += 1;
-        pp_tokens += (uint64_t) T;
-        pp_active_exps += (uint64_t) n_active;
-        pp_total_exps += (uint64_t) ne;
+
+        const std::vector<uint8_t> & active_mask = stream_cached_active_mask;
+        const std::vector<uint32_t> & freq = stream_cached_freq;
+        int32_t tile_active = 0;
+        for (int32_t e = e_lo; e < e_hi; ++e) {
+            if (active_mask[(size_t) e]) ++tile_active;
+        }
+        pp_active_exps += (uint64_t) tile_active;
+        pp_total_exps += (uint64_t) (e_hi - e_lo);
 
         int64_t layer_ovl_us = 0;
         int64_t layer_fin_us = 0;
@@ -4779,14 +5220,16 @@ struct llama_moe_cache::impl {
             bool used_bg = false;
             {
                 std::lock_guard<std::mutex> lk(bg_mtx);
-                used_bg = bg_job_active && pref_il == il;
+                used_bg = bg_job_active && pref_il == il && pref_tile_idx == tile_idx;
             }
             if (used_bg) {
                 const int64_t t_hand = ggml_time_us();
                 layer_ovl_us = std::max<int64_t>(0, t_hand - bg_job_start_us);
                 pp_overlap_us += (uint64_t) layer_ovl_us;
-                bg_active_mask_buf = active_mask;
-                bg_active_ready.store(true, std::memory_order_release);
+                if (!bg_active_ready.load(std::memory_order_acquire)) {
+                    bg_active_mask_buf = active_mask;
+                    bg_active_ready.store(true, std::memory_order_release);
+                }
                 {
                     std::unique_lock<std::mutex> lk(bg_mtx);
                     bg_done_cv.wait(lk, [&]() { return bg_job_done; });
@@ -4798,17 +5241,22 @@ struct llama_moe_cache::impl {
                 nvme_wait_us_total += (uint64_t) layer_fin_us;
             } else {
                 cancel_bg_stream_job();
-                const bool want_slab = can_use_gguf_slab(g, il) && (T >= (int64_t) prefill_slab_min_t || n_active * 100 >= ne * 82);
-                if (pref_il != il || pref_use_slab != want_slab) {
+                const int32_t tile_span = std::max<int32_t>(1, e_hi - e_lo);
+                const bool want_slab = can_use_gguf_slab(g, il) &&
+                        (T >= (int64_t) prefill_slab_min_t || tile_active * 100 >= tile_span * 82);
+                if (pref_il != il || pref_tile_idx != tile_idx || pref_use_slab != want_slab) {
                     pref_il = il;
+                    pref_tile_idx = tile_idx;
+                    pref_e_lo = e_lo;
+                    pref_e_hi = e_hi;
                     pref_bank = bank_idx;
                     pref_bank_writable = true;
-                    pref_next_e = 0;
+                    pref_next_e = e_lo;
                     pref_loaded.assign((size_t) ne, 0);
                     pref_use_slab = want_slab;
                     if (want_slab) {
-                        build_prefill_slabs(g, il);
-                        ++pp_slab_layers;
+                        build_prefill_slabs(g, il, e_lo, e_hi);
+                        if (tile_idx == 0) ++pp_slab_layers;
                     }
                 } else {
                     pref_bank_writable = true;
@@ -4817,16 +5265,19 @@ struct llama_moe_cache::impl {
                     // already in warm VRAM — fast D2D copy on stream 0, zero NVMe/PCIe traffic
                     const int32_t * vram_slots = g.cache.slot_map[(size_t) l.owner];
                     if (vram_slots) {
-                        for (int32_t e = 0; e < ne; ++e) {
+                        for (int32_t e = e_lo; e < e_hi; ++e) {
                             if (!active_mask[(size_t) e] || pref_loaded[(size_t) e] != 0) continue;
                             const int32_t vs = vram_slots[e];
                             if (vs >= reserved_slots && vs < g.n_slots) {
-                                for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                                const size_t local_e = (size_t) (e - e_lo);
+                                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                                     ggml_tensor * bank = g.banks[ip];
-                                    const size_t expert_size = bank->nb[2];
+                                    const size_t expert_size = l.experts[ip]->nb[2];
+                                    const size_t vram_stride = g.bank_part_stride[ip];
+                                    const size_t bank_byte_base = bank_slot_off * vram_stride;
                                     ggml_backend_cuda_copy_d2d_async(backend, bank,
-                                            (size_t) (bank_base + e) * expert_size,
-                                            bank, (size_t) vs * expert_size, expert_size);
+                                            bank_byte_base + local_e * expert_size,
+                                            bank, (size_t) vs * vram_stride, expert_size);
                                 }
                                 pref_loaded[(size_t) e] = 2;
                             }
@@ -4847,7 +5298,7 @@ struct llama_moe_cache::impl {
                         }
                     } else {
                         int32_t rem_active = 0;
-                        for (int32_t e = 0; e < ne; ++e) {
+                        for (int32_t e = e_lo; e < e_hi; ++e) {
                             if (active_mask[(size_t) e] && pref_loaded[(size_t) e] != 2) ++rem_active;
                         }
                         if (rem_active == 0) break;
@@ -4871,11 +5322,14 @@ struct llama_moe_cache::impl {
         } else {
             cancel_bg_stream_job();
             pref_use_slab = false;
-            if (pref_il != il) {
+            if (pref_il != il || pref_tile_idx != tile_idx) {
                 pref_il = il;
+                pref_tile_idx = tile_idx;
+                pref_e_lo = e_lo;
+                pref_e_hi = e_hi;
                 pref_bank = bank_idx;
                 pref_bank_writable = true;
-                pref_next_e = 0;
+                pref_next_e = e_lo;
                 pref_loaded.assign((size_t) ne, 0);
             } else {
                 pref_bank_writable = true;
@@ -4884,19 +5338,28 @@ struct llama_moe_cache::impl {
             pref_active_mask = active_mask;
 
             const int64_t t_fin0 = ggml_time_us();
-            while (pref_next_e < ne) {
-                pump_prefill_layer(backend, g, ne);
+            while (pref_next_e < e_hi) {
+                pump_prefill_layer(backend, g, e_hi - e_lo);
             }
             layer_fin_us = std::max<int64_t>(0, ggml_time_us() - t_fin0);
             pp_pinned_h2d_us += (uint64_t) layer_fin_us;
         }
 
-        // sync stream 0 to copy stream 7 and upload identity slot_map
+        // sync stream 0 to copy stream 7 and upload identity or per-tile slot_map
         ggml_backend_cuda_copy_stream_sync_to_compute(backend);
         d.copy_stream_pending = false;
-        ggml_backend_tensor_set_async(backend, dst, stream_identity_map.data(), 0, ggml_nbytes(src));
+        if (n_tiles == 1) {
+            ggml_backend_tensor_set_async(backend, dst, stream_identity_map.data(), 0, ggml_nbytes(src));
+        } else {
+            // out-of-tile experts map to tile_e (== ne02), which MMQ_ID skips cleanly
+            stream_tile_map.assign((size_t) ne, tile_e);
+            for (int32_t e = e_lo; e < e_hi; ++e) {
+                stream_tile_map[(size_t) e] = e - e_lo;
+            }
+            ggml_backend_tensor_set_async(backend, dst, stream_tile_map.data(), 0, ggml_nbytes(src));
+        }
 
-        // seed hottest prefill experts into warm VRAM (D2D) and dynamic RAM (D2H)
+        // seed hottest prefill experts belonging to this tile into warm VRAM (D2D) and dynamic RAM (D2H)
         const int32_t warm_base = reserved_slots;
         const int32_t warm_slots = std::max<int32_t>(0, g.n_slots - reserved_slots);
         const int32_t m_vram = (warm_slots > 0 && g.n_owners > 0 && prefill_seed_vram_cfg > 0)
@@ -4909,7 +5372,7 @@ struct llama_moe_cache::impl {
 
         if ((m_vram > 0 || m_ram > 0) && l.owner == il) {
             std::vector<int32_t> hot_exps;
-            hot_exps.reserve((size_t) n_active);
+            hot_exps.reserve((size_t) stream_cached_n_active);
             for (int32_t e = 0; e < ne; ++e) {
                 if (active_mask[(size_t) e]) hot_exps.push_back(e);
             }
@@ -4924,22 +5387,26 @@ struct llama_moe_cache::impl {
             const size_t v_end = std::min<size_t>(hot_exps.size(), (size_t) m_vram);
             for (size_t i = 0; i < v_end; ++i) {
                 const int32_t e = hot_exps[i];
+                if (e < e_lo || e >= e_hi) continue;
                 bool was_hit = false;
                 const int32_t ws = g.cache.seed_slot_in_range(l.owner, e, warm_base, g.n_slots,
                         (float) freq[(size_t) e], was_hit);
                 if (ws >= 0 && !was_hit) {
-                    for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                    const size_t local_e = (size_t) (e - e_lo);
+                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                         ggml_tensor * bank = g.banks[ip];
-                        const size_t expert_size = bank->nb[2];
-                        ggml_backend_cuda_copy_d2d_async(backend, bank, (size_t) ws * expert_size,
-                                bank, (size_t) (bank_base + e) * expert_size, expert_size);
+                        const size_t expert_size = l.experts[ip]->nb[2];
+                        const size_t vram_stride = g.bank_part_stride[ip];
+                        const size_t bank_byte_base = bank_slot_off * vram_stride;
+                        ggml_backend_cuda_copy_d2d_async(backend, bank, (size_t) ws * vram_stride,
+                                bank, bank_byte_base + local_e * expert_size, expert_size);
                     }
                     ++pp_seed_vram_cnt;
                 }
             }
             const size_t r_end = std::min<size_t>(hot_exps.size(), (size_t) (m_vram + m_ram));
             if (m_ram > 0 && r_end > v_end) {
-                const size_t n_parts = g.banks.size();
+                const size_t n_parts = l.experts.size();
                 auto is_ram_seed_prot = [&](int32_t s, int32_t key) {
                     if (g.ram_slot_inflight[(size_t) s] > 0) return true;
                     if (g.ram_slot_h2d_gen[(size_t) s] == nvme_layer_gen ||
@@ -4949,6 +5416,7 @@ struct llama_moe_cache::impl {
                 };
                 for (size_t i = v_end; i < r_end; ++i) {
                     const int32_t e = hot_exps[i];
+                    if (e < e_lo || e >= e_hi) continue;
                     bool was_hit = false;
                     size_t ev = 0;
                     const int32_t rs = g.ram_cache.admit_slot_protected(l.owner, e, T, false, false,
@@ -4958,15 +5426,17 @@ struct llama_moe_cache::impl {
                         g.ram_slot_is_pf[(size_t) rs] = 0;
                         g.ram_slot_pending_vram[(size_t) rs] = -1;
                         g.ram_slot_h2d_gen[(size_t) rs] = nvme_layer_gen;
+                        const size_t local_e = (size_t) (e - e_lo);
                         for (size_t ip = 0; ip < n_parts; ++ip) {
                             if (!g.epack_enabled) {
                                 g.ram_head_pad[(size_t) rs * n_parts + ip] = 0;
                             }
                             ggml_tensor * bank = g.banks[ip];
-                            const size_t expert_size = bank->nb[2];
+                            const size_t expert_size = l.experts[ip]->nb[2];
+                            const size_t bank_byte_base = bank_slot_off * g.bank_part_stride[ip];
                             ggml_backend_cuda_get_tensor_async_copy(backend, bank,
-                                    nvme_ram_slot_ptr(g, rs, ip),
-                                    (size_t) (bank_base + e) * expert_size, expert_size);
+                                    nvme_ram_slot_ptr(g, l, rs, ip),
+                                    bank_byte_base + local_e * expert_size, expert_size);
                             pp_d2h_ram_bytes += expert_size;
                         }
                         d.copy_stream_pending = true;
@@ -4974,7 +5444,7 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
-            if (g.cache.policy == llama_moe_cache_policy_detail::kind::classlru) {
+            if (tile_idx + 1 == n_tiles && g.cache.policy == llama_moe_cache_policy_detail::kind::classlru) {
                 g.cache.clock[(size_t) l.owner] += 1;
                 if (g.nvme_backed && pin_base < 0) {
                     g.ram_cache.clock[(size_t) l.owner] += 1;
@@ -4983,31 +5453,54 @@ struct llama_moe_cache::impl {
         }
 
         stream_last_il[bank_idx] = il;
-        stream_last_active[bank_idx] = std::move(active_mask);
+        stream_last_e_lo[bank_idx] = e_lo;
+        stream_last_e_hi[bank_idx] = e_hi;
+        stream_last_active[bank_idx] = active_mask;
 
-        // kick off next layer L+1 into the opposite VRAM bank before returning
-        const int32_t next_il = l.next_stream_il;
-        const bool next_is_streaming = (next_il >= 0 && (size_t) next_il < layers.size() &&
-                layers[(size_t) next_il].in_stream_graph);
-        if (next_is_streaming && use_double) {
+        // kick off next tile (or next layer's tile 0) into the opposite VRAM bank before returning
+        int32_t next_il = -1;
+        int32_t next_ti = 0;
+        if (tile_idx + 1 < n_tiles) {
+            next_il = il;
+            next_ti = tile_idx + 1;
+        } else if (l.next_stream_il >= 0 && (size_t) l.next_stream_il < layers.size() &&
+                layers[(size_t) l.next_stream_il].in_stream_graph) {
+            next_il = l.next_stream_il;
+            next_ti = 0;
+        }
+        if (next_il >= 0 && use_double) {
+            const int32_t next_e_lo = next_ti * tile_e;
+            const int32_t next_e_hi = std::min<int32_t>(ne, next_e_lo + tile_e);
+            const bool same_layer_next = (next_il == il);
             pref_il = next_il;
+            pref_tile_idx = next_ti;
+            pref_e_lo = next_e_lo;
+            pref_e_hi = next_e_hi;
             pref_bank = bank_idx ^ 1;
-            // double-buf: layer il-1 already finished on stream 0 above, so the other bank is free
+            // double-buf: previous tile already finished on stream 0 above, so the other bank is free
             pref_bank_writable = true;
-            pref_active_known = false;
-            pref_next_e = 0;
+            pref_active_known = same_layer_next;
+            if (same_layer_next) {
+                pref_active_mask = active_mask;
+            }
+            pref_next_e = next_e_lo;
             pref_loaded.assign((size_t) ne, 0);
             const int32_t next_owner = layers[(size_t) next_il].owner;
             const int32_t next_pin = g.nvme_backed ? g.ram_pin_base[(size_t) next_owner] : -1;
             if (g.nvme_backed && next_pin < 0) {
                 pref_use_slab = can_use_gguf_slab(g, next_il) && (T >= (int64_t) prefill_slab_min_t);
                 if (pref_use_slab) {
-                    build_prefill_slabs(g, next_il);
-                    ++pp_slab_layers;
+                    build_prefill_slabs(g, next_il, next_e_lo, next_e_hi);
+                    if (next_ti == 0) ++pp_slab_layers;
                 }
-                // wake bg worker so NVMe + copy-stream H2D overlap with layer L MMQ and layer L+1 attn/router
+                // wake bg worker so NVMe + copy-stream H2D overlap with current tile MMQ
                 ensure_bg_stream_thread();
-                bg_active_ready.store(false, std::memory_order_relaxed);
+                if (same_layer_next) {
+                    bg_active_mask_buf = active_mask;
+                    bg_active_ready.store(true, std::memory_order_release);
+                } else {
+                    bg_active_ready.store(false, std::memory_order_relaxed);
+                }
                 bg_cancel.store(false, std::memory_order_relaxed);
                 bg_job_start_us = ggml_time_us();
                 {
@@ -5020,12 +5513,13 @@ struct llama_moe_cache::impl {
                 bg_cv.notify_one();
             } else {
                 pref_use_slab = false;
-                // pinned RAM or host-RAM model: queue full layer async H2D right away
-                pump_prefill_layer(backend, g, ne);
+                // pinned RAM or host-RAM model: queue full tile async H2D right away
+                pump_prefill_layer(backend, g, next_e_hi - next_e_lo);
             }
         } else {
-            // last streaming layer in this ubatch; leave pref_il=-1 so finalize runs before decode
+            // last tile of last streaming layer in this ubatch; leave pref_il=-1 so finalize runs before decode
             pref_il = -1;
+            pref_tile_idx = 0;
             if (g.nvme_backed && bounce_io_inflight_total > 0 && any_stream_ring_inflight()) {
                 if (nvme_ring.inflight() > 0) nvme_ring.submit(0);
                 if (stripe_enabled && stripe_ring.inflight() > 0) stripe_ring.submit(0);
@@ -5038,14 +5532,15 @@ struct llama_moe_cache::impl {
         const int64_t dt_cb = std::max<int64_t>(0, ggml_time_us() - t_cb0);
         pp_cb_us += (uint64_t) dt_cb;
         if (prefill_stream_debug) {
-            std::fprintf(stderr, "[pp_stream] L%02d T=%lld K=%lld bank=%d pin=%d active=%d/%d ovl=%.2fms fin=%.2fms cb=%.2fms next=%d\n",
-                    il, (long long) T, (long long) K, bank_idx, (int) (pin_base >= 0), n_active, ne,
+            std::fprintf(stderr, "[pp_stream] L%02d.%d/%d T=%lld K=%lld bank=%d pin=%d active=%d/%d ovl=%.2fms fin=%.2fms cb=%.2fms next=%d.%d\n",
+                    il, tile_idx, n_tiles, (long long) T, (long long) K, bank_idx, (int) (pin_base >= 0),
+                    tile_active, e_hi - e_lo,
                     layer_ovl_us / 1000.0, layer_fin_us / 1000.0, dt_cb / 1000.0,
-                    next_is_streaming ? next_il : -1);
+                    next_il, next_ti);
         }
         return true;
 #else
-        GGML_UNUSED(backend); GGML_UNUSED(il); GGML_UNUSED(src); GGML_UNUSED(dst);
+        GGML_UNUSED(backend); GGML_UNUSED(il); GGML_UNUSED(tile_idx); GGML_UNUSED(src); GGML_UNUSED(dst);
         GGML_UNUSED(selected); GGML_UNUSED(T); GGML_UNUSED(K);
         return false;
 #endif
@@ -5081,6 +5576,10 @@ struct llama_moe_cache::impl {
         if (rd_tail_gated_misses > 0 || rd_tail_hits_preserved > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: jt_rd_cache admit_max_rank=%d protect_edge=%d tail_hits_preserved=%zu tail_misses_gated=%zu\n",
                     cache_admit_max_rank, cache_protect_edge_layers, rd_tail_hits_preserved, rd_tail_gated_misses);
+        }
+        if (gate_renorm_gamma > 0.0f) {
+            LLAMA_LOG_INFO("llama_moe_cache: jt_gate_renorm gamma=%.2f max=%.2f applied=%zu skipped=%zu\n",
+                    (double) gate_renorm_gamma, (double) gate_renorm_max, gate_renorm_applied, gate_renorm_skipped);
         }
         if (la_prefetched > 0 || la_prefetch_max > 0 || jt_auto) {
             const size_t tot_eval = la_prefetch_hits + la_prefetch_wasted;
@@ -5235,8 +5734,11 @@ void llama_moe_cache::clear_lookahead() { pimpl->clear_lookahead(); }
 void llama_moe_cache::periodic_tg_token_complete() { pimpl->periodic_tg_token_complete(); }
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * t) const { return pimpl->get_experts(t); }
 bool llama_moe_cache::prefill_stream_eligible(int32_t il, int64_t n_tokens) const { return pimpl->prefill_stream_eligible(il, n_tokens); }
+int32_t llama_moe_cache::prefill_stream_tiles(int32_t il, int64_t n_tokens) const { return pimpl->prefill_stream_tiles(il, n_tokens); }
 int32_t llama_moe_cache::clamp_ubatch_tokens(int32_t n_tokens) const { return pimpl->clamp_ubatch_tokens(n_tokens); }
 ggml_tensor * llama_moe_cache::get_stream_experts(int32_t il, const ggml_tensor * t, int64_t n_tokens) const { return pimpl->get_stream_experts(il, t, n_tokens); }
+ggml_tensor * llama_moe_cache::get_tile_slot_map(int32_t il, int32_t tile_idx, int64_t n_tokens, int64_t n_expert_used) const { return pimpl->get_tile_slot_map(il, tile_idx, n_tokens, n_expert_used); }
+ggml_tensor * llama_moe_cache::get_stream_tile_experts(int32_t il, int32_t tile_idx, const ggml_tensor * t, int64_t n_tokens) const { return pimpl->get_stream_tile_experts(il, tile_idx, t, n_tokens); }
 void llama_moe_cache::mark_layer_stream_mode(int32_t il, bool streaming) { pimpl->mark_layer_stream_mode(il, streaming); }
 int32_t llama_moe_cache::prefill_chunk_size() const { return pimpl->prefill_chunk_size(); }
 ggml_tensor * llama_moe_cache::get_router_bias(int32_t il, int64_t n_tokens) const { return pimpl->get_router_bias(il, n_tokens); }
