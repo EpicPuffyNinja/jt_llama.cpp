@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 560" width="1240" height="560" role="img" aria-label="Input (Prefill) &amp; Output (Decode) Throughput Across 30B–1.026T MoE Models">
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .title { font-size: 18px; font-weight: 700; fill: #e6edf3; }
+  .sub { font-size: 12px; fill: #8b949e; }
+  .panel-t { font-size: 14px; font-weight: 700; fill: #e6edf3; }
+  .label { font-size: 11px; fill: #c9d1d9; }
+  .val { font-size: 10.5px; font-weight: 700; fill: #e6edf3; }
+  .small { font-size: 10px; fill: #8b949e; }
+  .axis { font-size: 10px; fill: #8b949e; }
+</style>
+<rect width="1240" height="560" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+<text x="24" y="34" class="title">Input (Prefill) &amp; Output (Decode) Throughput Across 30B–1.026T MoE Models</text>
+<text x="24" y="54" class="sub">Single Consumer GPU: RTX 5070 Ti (16 GB GDDR7, 64 GB DDR4, Dual-NVMe) &amp; RX 7900 XTX (24 GB GDDR6, 32 GB DDR5) — Steady-State Measured</text>
+<rect x="24" y="74" width="584" height="462" rx="10" fill="#161b22" stroke="#30363d"/>
+<text x="40" y="100" class="panel-t">Input Throughput — 100% Bit-Exact Prefill (tok/s)</text>
+<text x="40" y="117" class="small">Layer-streaming &amp; sub-layer tile-streaming over NVMe / RAM (higher is better)</text>
+<line x1="260.0" y1="128" x2="260.0" y2="504" stroke="#21262d" stroke-width="1"/>
+<text x="260.0" y="520" text-anchor="middle" class="axis">0</text>
+<line x1="306.2" y1="128" x2="306.2" y2="504" stroke="#21262d" stroke-width="1"/>
+<text x="306.2" y="520" text-anchor="middle" class="axis">200</text>
+<line x1="352.5" y1="128" x2="352.5" y2="504" stroke="#21262d" stroke-width="1"/>
+<text x="352.5" y="520" text-anchor="middle" class="axis">400</text>
+<line x1="398.8" y1="128" x2="398.8" y2="504" stroke="#21262d" stroke-width="1"/>
+<text x="398.8" y="520" text-anchor="middle" class="axis">600</text>
+<line x1="445.0" y1="128" x2="445.0" y2="504" stroke="#21262d" stroke-width="1"/>
+<text x="445.0" y="520" text-anchor="middle" class="axis">800</text>
+<text x="252" y="150" text-anchor="end" class="label">122B Qwen3.5 (5070 Ti, 4K stream)</text>
+<rect x="260" y="138" width="180.3" height="16" rx="3" fill="#58a6ff" opacity="0.90"/>
+<text x="446.3" y="150" class="val">779.6</text>
+<text x="596" y="150" text-anchor="end" class="small">6.83 GPU T/J</text>
+<text x="252" y="178.2" text-anchor="end" class="label">80B Qwen3-Next (7900 XTX, 4K)</text>
+<rect x="260" y="166.2" width="164.3" height="16" rx="3" fill="#f78166" opacity="0.90"/>
+<text x="430.3" y="178.2" class="val">710.3</text>
+<text x="596" y="178.2" text-anchor="end" class="small">ROCm/HIP</text>
+<text x="252" y="206.39999999999998" text-anchor="end" class="label">122B Qwen3.5 (7900 XTX, 2K)</text>
+<rect x="260" y="194.39999999999998" width="119.9" height="16" rx="3" fill="#f78166" opacity="0.90"/>
+<text x="385.9" y="206.39999999999998" class="val">518.4</text>
+<text x="596" y="206.39999999999998" text-anchor="end" class="small">3.00 GPU T/J</text>
+<text x="252" y="234.59999999999997" text-anchor="end" class="label">397B Qwen3.5 (5070 Ti, 5.2K Dual-NVMe)</text>
+<rect x="260" y="222.59999999999997" width="102.8" height="16" rx="3" fill="#58a6ff" opacity="0.90"/>
+<text x="368.8" y="234.59999999999997" class="val">444.4</text>
+<text x="596" y="234.59999999999997" text-anchor="end" class="small">9.67 GB/s</text>
+<text x="252" y="262.79999999999995" text-anchor="end" class="label">397B Qwen3.5 (5070 Ti, 64K Dual-NVMe)</text>
+<rect x="260" y="250.79999999999995" width="91.7" height="16" rx="3" fill="#39c5cf" opacity="0.90"/>
+<text x="357.7" y="262.79999999999995" class="val">396.6</text>
+<text x="596" y="262.79999999999995" text-anchor="end" class="small">18/18 needles</text>
+<text x="252" y="290.99999999999994" text-anchor="end" class="label">397B Qwen3.5 (5070 Ti, 5.2K @ 1800MHz)</text>
+<rect x="260" y="278.99999999999994" width="89.1" height="16" rx="3" fill="#3fb950" opacity="0.90"/>
+<text x="355.1" y="290.99999999999994" class="val">385.3</text>
+<text x="596" y="290.99999999999994" text-anchor="end" class="small">113W · 3.40 T/J</text>
+<text x="252" y="319.19999999999993" text-anchor="end" class="label">397B Qwen3.5 (5070 Ti, 128K Dual-NVMe)</text>
+<rect x="260" y="307.19999999999993" width="67.6" height="16" rx="3" fill="#39c5cf" opacity="0.90"/>
+<text x="333.6" y="319.19999999999993" class="val">292.5</text>
+<text x="596" y="319.19999999999993" text-anchor="end" class="small">18/18 needles</text>
+<text x="252" y="347.3999999999999" text-anchor="end" class="label">106B GLM-4.5-Air (5070 Ti, 4K stream)</text>
+<rect x="260" y="335.3999999999999" width="63.2" height="16" rx="3" fill="#58a6ff" opacity="0.90"/>
+<text x="329.2" y="347.3999999999999" class="val">273.2</text>
+<text x="596" y="347.3999999999999" text-anchor="end" class="small">6.63x baseline</text>
+<text x="252" y="375.5999999999999" text-anchor="end" class="label">1.026T Kimi-K2.5 (5070 Ti, 8.8K Dual-NVMe)</text>
+<rect x="260" y="363.5999999999999" width="48.7" height="16" rx="3" fill="#bc8cff" opacity="0.90"/>
+<text x="314.7" y="375.5999999999999" class="val">210.6</text>
+<text x="596" y="375.5999999999999" text-anchor="end" class="small">98.8% I/O hidden</text>
+<text x="252" y="403.7999999999999" text-anchor="end" class="label">397B Qwen3.5 (7900 XTX, 4K stream)</text>
+<rect x="260" y="391.7999999999999" width="42.7" height="16" rx="3" fill="#f78166" opacity="0.90"/>
+<text x="308.7" y="403.7999999999999" class="val">184.8</text>
+<text x="596" y="403.7999999999999" text-anchor="end" class="small">37x vs stock</text>
+<text x="252" y="431.9999999999999" text-anchor="end" class="label">1.026T Kimi-K2.5 (5070 Ti, 32K MLA)</text>
+<rect x="260" y="419.9999999999999" width="36.3" height="16" rx="3" fill="#bc8cff" opacity="0.90"/>
+<text x="302.3" y="431.9999999999999" class="val">156.9</text>
+<text x="596" y="431.9999999999999" text-anchor="end" class="small">3/3 · 0.23s KV</text>
+<text x="252" y="460.1999999999999" text-anchor="end" class="label">1.026T Kimi-K2.5 (5070 Ti, 4.4K @ 1800)</text>
+<rect x="260" y="448.1999999999999" width="30.5" height="16" rx="3" fill="#3fb950" opacity="0.90"/>
+<text x="296.5" y="460.1999999999999" class="val">131.8</text>
+<text x="596" y="460.1999999999999" text-anchor="end" class="small">108W · 1.22 T/J</text>
+<text x="252" y="488.39999999999986" text-anchor="end" class="label">1.026T Kimi-K2.5 (5070 Ti, 64K MLA)</text>
+<rect x="260" y="476.39999999999986" width="24.0" height="16" rx="3" fill="#bc8cff" opacity="0.90"/>
+<text x="290.0" y="488.39999999999986" class="val">103.9</text>
+<text x="596" y="488.39999999999986" text-anchor="end" class="small">1.61G free · 0.47s KV</text>
+<rect x="632" y="74" width="584" height="462" rx="10" fill="#161b22" stroke="#30363d"/>
+<text x="648" y="100" class="panel-t">Output Throughput — Steady-State Decode (tok/s)</text>
+<text x="648" y="117" class="small">Quality-verified modes across 30B–1.026T + marked 1T physical roofline</text>
+<line x1="868.0" y1="128" x2="868.0" y2="504" stroke="#21262d" stroke-width="1"/>
+<text x="868.0" y="520" text-anchor="middle" class="axis">0</text>
+<line x1="909.0" y1="128" x2="909.0" y2="504" stroke="#21262d" stroke-width="1"/>
+<text x="909.0" y="520" text-anchor="middle" class="axis">50</text>
+<line x1="949.9" y1="128" x2="949.9" y2="504" stroke="#21262d" stroke-width="1"/>
+<text x="949.9" y="520" text-anchor="middle" class="axis">100</text>
+<line x1="990.9" y1="128" x2="990.9" y2="504" stroke="#21262d" stroke-width="1"/>
+<text x="990.9" y="520" text-anchor="middle" class="axis">150</text>
+<line x1="1031.8" y1="128" x2="1031.8" y2="504" stroke="#21262d" stroke-width="1"/>
+<text x="1031.8" y="520" text-anchor="middle" class="axis">200</text>
+<text x="860" y="147" text-anchor="end" class="label">80B Qwen3-Next (5070 Ti, suf6 Auto)</text>
+<rect x="868" y="136" width="162.7" height="14" rx="3" fill="#58a6ff" opacity="0.90"/>
+<text x="1036.7" y="147" class="val">198.6</text>
+<text x="1204" y="147" text-anchor="end" class="small">165 @ 83W · 2.17 T/J</text>
+<text x="860" y="171.4" text-anchor="end" class="label">397B Qwen3.5 Fast (5070 Ti, HE-164)</text>
+<rect x="868" y="160.4" width="161.0" height="14" rx="3" fill="#3fb950" opacity="0.90"/>
+<text x="1035.0" y="171.4" class="val">196.6</text>
+<text x="1204" y="171.4" text-anchor="end" class="small">86.6% pass · 0 loops</text>
+<text x="860" y="195.8" text-anchor="end" class="label">30B Qwen3-A3B (5070 Ti, 2100MHz)</text>
+<rect x="868" y="184.8" width="150.5" height="14" rx="3" fill="#58a6ff" opacity="0.90"/>
+<text x="1024.5" y="195.8" class="val">183.7</text>
+<text x="1204" y="195.8" text-anchor="end" class="small">101W · 1.83 T/J</text>
+<text x="860" y="220.20000000000002" text-anchor="end" class="label">30B Qwen3-A3B (7900 XTX, suf6 Auto)</text>
+<rect x="868" y="209.20000000000002" width="117.9" height="14" rx="3" fill="#f78166" opacity="0.90"/>
+<text x="991.9" y="220.20000000000002" class="val">143.9</text>
+<text x="1204" y="220.20000000000002" text-anchor="end" class="small">115 @ 162W · 19/20</text>
+<text x="860" y="244.60000000000002" text-anchor="end" class="label">397B Qwen3.5 Fast (5070 Ti, GSM8K-100)</text>
+<rect x="868" y="233.60000000000002" width="99.0" height="14" rx="3" fill="#3fb950" opacity="0.90"/>
+<text x="973.0" y="244.60000000000002" class="val">120.9</text>
+<text x="1204" y="244.60000000000002" text-anchor="end" class="small">96.7±2.3% · 88W</text>
+<text x="860" y="269.0" text-anchor="end" class="label">80B Qwen3-Next (7900 XTX, suf6 Auto)</text>
+<rect x="868" y="258.0" width="88.0" height="14" rx="3" fill="#f78166" opacity="0.90"/>
+<text x="962.0" y="269.0" class="val">107.4</text>
+<text x="1204" y="269.0" text-anchor="end" class="small">89.5 @ 129W · 19/20</text>
+<text x="860" y="293.4" text-anchor="end" class="label">122B Qwen3.5 (5070 Ti, Auto)</text>
+<rect x="868" y="282.4" width="69.9" height="14" rx="3" fill="#58a6ff" opacity="0.90"/>
+<text x="943.9" y="293.4" class="val">85.4</text>
+<text x="1204" y="293.4" text-anchor="end" class="small">3.42x vs baseline</text>
+<text x="860" y="317.79999999999995" text-anchor="end" class="label">106B GLM-4.5-Air (5070 Ti, MTP+LA)</text>
+<rect x="868" y="306.79999999999995" width="62.9" height="14" rx="3" fill="#58a6ff" opacity="0.90"/>
+<text x="936.9" y="317.79999999999995" class="val">76.8</text>
+<text x="1204" y="317.79999999999995" text-anchor="end" class="small">60 @ 101W</text>
+<text x="860" y="342.19999999999993" text-anchor="end" class="label">122B Qwen3.5 (7900 XTX, grp1)</text>
+<rect x="868" y="331.19999999999993" width="58.0" height="14" rx="3" fill="#f78166" opacity="0.90"/>
+<text x="932.0" y="342.19999999999993" class="val">70.8</text>
+<text x="1204" y="342.19999999999993" text-anchor="end" class="small">55.2 @ 147W · 19/20</text>
+<text x="860" y="366.5999999999999" text-anchor="end" class="label">397B Deep Lazy-Exact (7900 XTX, AIME26)</text>
+<rect x="868" y="355.5999999999999" width="52.9" height="14" rx="3" fill="#f78166" opacity="0.90"/>
+<text x="926.9" y="366.5999999999999" class="val">64.6</text>
+<text x="1204" y="366.5999999999999" text-anchor="end" class="small">8/10 (80%) · 144W</text>
+<text x="860" y="390.9999999999999" text-anchor="end" class="label">229B MiniMax-M2.7 (5070 Ti, suf6)</text>
+<rect x="868" y="379.9999999999999" width="52.3" height="14" rx="3" fill="#58a6ff" opacity="0.90"/>
+<text x="926.3" y="390.9999999999999" class="val">63.8</text>
+<text x="1204" y="390.9999999999999" text-anchor="end" class="small">55.6 @ 82W</text>
+<text x="860" y="415.39999999999986" text-anchor="end" class="label">397B Deep Dual-NVMe (5070 Ti, AIME26)</text>
+<rect x="868" y="404.39999999999986" width="22.6" height="14" rx="3" fill="#39c5cf" opacity="0.90"/>
+<text x="896.6" y="415.39999999999986" class="val">27.6</text>
+<text x="1204" y="415.39999999999986" text-anchor="end" class="small">87.8% / maj@3 93.3%</text>
+<text x="860" y="439.79999999999984" text-anchor="end" class="label">397B Lossless T=1 (5070 Ti, Dual-NVMe)</text>
+<rect x="868" y="428.79999999999984" width="8.3" height="14" rx="3" fill="#d29922" opacity="0.90"/>
+<text x="882.3" y="439.79999999999984" class="val">10.1</text>
+<text x="1204" y="439.79999999999984" text-anchor="end" class="small">100% SHA bit-exact</text>
+<text x="860" y="464.1999999999998" text-anchor="end" class="label">1.026T Kimi-K2.5 Lossless T=1 (5070 Ti)</text>
+<rect x="868" y="453.1999999999998" width="3.0" height="14" rx="3" fill="#bc8cff" opacity="0.90"/>
+<text x="877.0" y="464.1999999999998" class="val">1.7</text>
+<text x="1204" y="464.1999999999998" text-anchor="end" class="small">44W @ 1800 · 4/4</text>
+<text x="860" y="488.5999999999998" text-anchor="end" class="label">1.026T Roofline Only (cache-bias)*</text>
+<rect x="868" y="477.5999999999998" width="90.9" height="14" rx="3" fill="#f85149" fill-opacity="0.25" stroke="#f85149" stroke-width="1.5" stroke-dasharray="4,2"/>
+<text x="964.9" y="488.5999999999998" class="val">111.0</text>
+<text x="1204" y="488.5999999999998" text-anchor="end" class="small">*degraded (0/4)</text>
+</svg>
